@@ -2,12 +2,22 @@
 #
 # Each slot (systemd template instance) registers an *ephemeral* Forgejo
 # runner via the v15 HTTP API, boots a per-job VM with that seed, and recycles
-# once the VM exits (Forgejo de-registers the runner server-side after the job).
+# once the VM exits (Forgejo de-registers the runner server-side after the
+# job).
+#
+# The slot unit is deliberately thin: ExecStart is a wrapper that resolves %i,
+# prepares the work/state directories and `exec`s the plain shell scripts in
+# lib/ (fegies-ci-register.sh → fegies-ci-boot.sh). Those files are
+# env-parametrized on purpose — the tests/e2e harness runs them standalone
+# with the same env contract — so all option values are wired as unit-level
+# environment variables here, and no nix-store path leaks into the scripts.
 #
 # The org API token never leaves the host: it enters the unit via
 # LoadCredential and its only consumer is the registration curl.
 #
-# NOTE: untested scaffold (2026-12-12) — see docs/PLAN.md §6 before use.
+# NOTE: untested against a live Forgejo (2026-12-12) — see docs/PLAN.md §6
+# (rollout smoke tests) before production use.
+
 {
   config,
   lib,
@@ -23,59 +33,54 @@ let
     ;
   cfg = config.fegies.ci.pool;
 
-  bootSlot = pkgs.writeShellScript "fegies-ci-pool-slot" ''
+  # Plain shell scripts (all tools resolved via PATH inside them).
+  registerScript = ./../lib/fegies-ci-register.sh;
+  bootScript = ./../lib/fegies-ci-boot.sh;
+
+  # Thin per-slot launcher: validate %i, prepare dirs, hand over to the two
+  # scripts with per-slot env. Everything else comes from the unit's
+  # `environment` (option values) or from the scripts' own defaults.
+  slotWrapper = pkgs.writeShellScript "fegies-ci-pool-slot" ''
     set -euo pipefail
 
-    slot="$1"
+    slot="''${1:-}"
+    if [[ ! "$slot" =~ ^[0-9]+$ ]]; then
+      echo "fegies-ci: invalid slot '$slot' (must match ^[0-9]+\$)" >&2
+      exit 1
+    fi
 
-    workdir=/run/fegies-ci-pool
-    mkdir -p "$workdir"
-    chmod 700 "$workdir"
+    workdir="''${FEGIES_WORKDIR:-/run/fegies-ci-pool}"
+    statedir="''${FEGIES_STATEDIR:-/var/lib/fegies-ci-pool}"
+    mkdir -p "$workdir" "$statedir"
+    chmod 700 "$workdir" "$statedir"
 
-    # --- 1. Register an ephemeral runner for this VM -------------------------
-    # POST /orgs/{org}/actions/runners {name, ephemeral: true} -> {uuid, token}
-    response="$(
-      curl -sSf -X POST \
-        -H "Authorization: token $(<"$CREDENTIALS_DIRECTORY/runner-token")" \
-        -H "Content-Type: application/json" \
-        -H "Accept: application/json" \
-        --data '{"name":"fegies-ci-slot-'"$slot"'","description":"fegies-ci per-job VM (ephemeral)","ephemeral":true}' \
-        "${cfg.forgejo.url}/api/v1/orgs/${cfg.forgejo.org}/actions/runners"
-    )"
+    # Stale sockets from a previous slot run make qemu fail to bind its
+    # chardevices — always start from a clean slate.
+    rm -f "$workdir/ga-$slot.sock" "$workdir/monitor-$slot.sock"
 
-    seed="$workdir/seed-$slot.json"
-    jq -n \
-      --arg forgejo_url "${cfg.forgejo.url}" \
-      --arg uuid "$(jq -r .uuid <<<"$response")" \
-      --arg token "$(jq -r .token <<<"$response")" \
-      --arg cache_url "${cfg.cacheServerUrl}" \
-      --arg cache_secret "$(cat "$CREDENTIALS_DIRECTORY/cache-secret")" \
-      '{forgejo_url: $forgejo_url, uuid: $uuid, token: $token, cache_url: $cache_url, cache_secret: $cache_secret}' \
-      > "$seed"
-    chmod 600 "$seed"
+    # 1. Register an ephemeral runner + write the seed JSON (and ledger line).
+    FEGIES_SLOT="$slot"
+    FEGIES_SEED_OUT="$workdir/seed-$slot.json"
+    FEGIES_LEDGER_FILE="$statedir/registered-runners"
+    "${registerScript}"
 
-    # --- 2. Boot the VM with the seed ----------------------------------------
-    # Fresh qcow2 overlay on the shared read-only base: per-job disk state is
-    # discarded with the overlay. The overlay lives on the persistent state
-    # dir (NOT /run) — job build output must not consume tmpfs/RAM.
-    overlay=/var/lib/fegies-ci-pool/overlay-$slot.qcow2
-    rm -f "$overlay"
-    ${lib.getExe' cfg.qemuPackage "qemu-img"} create \
-      -f qcow2 -F qcow2 \
-      -b ${cfg.image}/nixos.qcow2 \
-      "$overlay" \
-      "${cfg.diskSize}"
+    # 2. Boot the VM with the seed on a fresh qcow2 overlay. The boot script
+    #    execs qemu, so qemu ends up as PID 1 of this unit.
+    export FEGIES_SLOT
+    FEGIES_SEED="$FEGIES_SEED_OUT"
+    FEGIES_OVERLAY="$statedir/overlay-$slot.qcow2"
+    FEGIES_QEMU_GA_SOCKET="$workdir/ga-$slot.sock"
+    FEGIES_MONITOR_SOCKET="$workdir/monitor-$slot.sock"
+    exec "${bootScript}"
+  '';
 
-    exec ${cfg.qemuPackage}/bin/qemu-system-x86_64 \
-      -enable-kvm \
-      -cpu ${cfg.cpu} \
-      -smp ${toString cfg.cpus} \
-      -m ${toString cfg.memory} \
-      -name "fegies-ci-slot-$slot" \
-      -drive file="$overlay",if=virtio,format=qcow2 \
-      -nic user,model=virtio-net-pci \
-      -fw_cfg "name=opt/org.fegies/ci-seed,file=$seed" \
-      -nographic
+  # Self-healing for burned StartLimitBurst: without it, a fail-loop (e.g.
+  # revoked token) leaves every slot dead until a human runs
+  # `systemctl reset-failed`.
+  resetScript = pkgs.writeShellScript "fegies-ci-pool-reset" ''
+    # systemctl itself expands the shell-style glob; `|| true` keeps the
+    # oneshot green when no slot is in failed state.
+    "${pkgs.systemd}/bin/systemctl" reset-failed 'fegies-ci-pool@*' || true
   '';
 in
 {
@@ -92,7 +97,7 @@ in
       type = types.package;
       description = ''
         Runner VM image, e.g. `fegies-ci.lib.mkRunnerImage { }`. Must contain a
-        `disk.qcow2` (see lib/mk-runner-image.nix).
+        `nixos.qcow2` file (see lib/mk-runner-image.nix).
       '';
     };
 
@@ -183,21 +188,43 @@ in
         jq
       ];
 
+      # Option values are wired as env (the lib/*.sh scripts read exactly
+      # these names); the wrapper only adds per-slot paths on top.
+      # FEGIES_WORKDIR / FEGIES_STATEDIR mirror the RuntimeDirectory /
+      # StateDirectory below.
+      environment = {
+        FEGIES_FORGEJO_URL = cfg.forgejo.url;
+        FEGIES_ORG = cfg.forgejo.org;
+        FEGIES_IMAGE = "${cfg.image}";
+        FEGIES_QEMU = "${lib.getExe' cfg.qemuPackage "qemu-system-x86_64"}";
+        FEGIES_QEMU_IMG = "${lib.getExe' cfg.qemuPackage "qemu-img"}";
+        FEGIES_CACHE_URL = cfg.cacheServerUrl;
+        FEGIES_DISK_SIZE = cfg.diskSize;
+        FEGIES_CPUS = toString cfg.cpus;
+        FEGIES_MEMORY = toString cfg.memory;
+        FEGIES_CPU = cfg.cpu;
+        FEGIES_WORKDIR = "/run/fegies-ci-pool";
+        FEGIES_STATEDIR = "/var/lib/fegies-ci-pool";
+      };
+
       unitConfig = {
-        # A fail-loop (e.g. bad token) must not hammer the Forgejo API.
+        # A fail-loop (e.g. bad token) must not hammer the Forgejo API. If the
+        # burst is burned, fegies-ci-pool-reset.{service,timer} self-heal.
         StartLimitIntervalSec = 300;
         StartLimitBurst = 5;
       };
 
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${bootSlot} %i";
+        ExecStart = "${slotWrapper} %i";
         Restart = "always";
         RestartSec = "10s";
-        # Idle VMs poll forever; recycle the slot so fresh runner config and
-        # image version get picked up. Must exceed the VM's `timeout` option
-        # (2h) with headroom for job startup.
-        RuntimeMaxSec = "4h";
+        # Slot budget: VM boot (~15 s) + idle wait (runner polls via --wait) +
+        # one full job (runner timeout below is 2 h). A RuntimeMaxSec stop
+        # also kills a running job — the accepted recycling trade-off
+        # (docs/PLAN.md §3/§5): fresh image/runner config per boot beats
+        # unbounded idle residency.
+        RuntimeMaxSec = "8h";
         User = "fegies-ci-pool";
         Group = "fegies-ci-pool";
         StateDirectory = "fegies-ci-pool";
@@ -205,6 +232,20 @@ in
         LoadCredential = [
           "runner-token:${cfg.forgejo.runnerTokenFile}"
           "cache-secret:${cfg.cacheSecretFile}"
+        ];
+        # File perms / resource caps: per-slot VM RAM must fit inside
+        # MemoryMax — bump together with fegies.ci.pool.memory.
+        UMask = "0077";
+        TasksMax = 512;
+        MemoryHigh = "3G";
+        MemoryMax = "4G";
+        CapabilityBoundingSet = "";
+        LimitNOFILE = 65536;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+          "AF_NETLINK"
         ];
         NoNewPrivileges = true;
         PrivateTmp = true;
@@ -218,8 +259,24 @@ in
       };
     };
 
-    # TODO: timer to prune stale ephemeral runners that never received a job
-    # (GET /orgs/fegies/actions/runners, filter ephemeral & old, DELETE).
+    systemd.services."fegies-ci-pool-reset" = {
+      description = "Reset failed state of fegies-ci-pool@ slots (self-heal burned StartLimitBurst)";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${resetScript}";
+      };
+    };
+
+    systemd.timers."fegies-ci-pool-reset" = {
+      description = "Periodically reset failed state of fegies-ci-pool@ slots";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        Unit = "fegies-ci-pool-reset.service";
+        OnBootSec = "5min";
+        OnUnitActiveSec = "10min";
+      };
+    };
+
     # TODO: on-demand booting by watching the Forgejo task list (idle cost).
   };
 }
