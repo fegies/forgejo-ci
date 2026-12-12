@@ -122,6 +122,104 @@
           test "$instanceUnits" = "$expectedSlots"
           touch $out
         '';
+
+        # ── Workstream A: host-side nix pull-through mirror (modules/nix-mirror.nix) ──
+        #
+        # Both checks evaluate the module standalone with a LOOPBACK STUB
+        # `upstream`: the build sandbox cannot resolve cache.nixos.org for
+        # the module's static proxy_pass, but "127.0.0.1" needs no DNS and
+        # the rendered file is otherwise byte-identical to production (the
+        # host literals below are identical across checks, so writeText
+        # determinism shares one store path).
+        #
+        # nix-mirror-nginx-t: offline `nginx -t` parse of the config (default
+        #   variant + the optional flake-registry vhost). The module keeps
+        #   pid/cache paths relative to nginx's `-p` prefix, so the bare
+        #   build dir with a `cache/` subdir is enough — no /var/lib needed.
+        # nix-mirror-runtime: behavioral check run by tests/test_nix_mirror.py
+        #   (stub origin + real nginx on loopback; passthrough, TTLs,
+        #   negative caching, lock collapse). The materialized $out below
+        #   lets the same unittest run from `nix develop` via
+        #   `nix build --offline .#checks.x86_64-linux.nix-mirror-runtime`.
+
+        nix-mirror-nginx-t =
+          let
+            mirrorHost = mirrorFlakeRegistry:
+              lib.nixosSystem {
+                system = "x86_64-linux";
+                modules = [
+                  ./modules
+                  {
+                    fegies.ci.nixMirror = {
+                      enable = true;
+                      # loopback stub for the static proxy_pass (see above)
+                      upstream = "http://127.0.0.1:44921";
+                      # non-default on purpose: proves the option flows
+                      # into proxy_cache_path max_size
+                      maxCacheSize = "77M";
+                      # the registry vhost's own static proxy_pass also
+                      # needs a sandbox-resolvable name
+                      flakeRegistryUpstream = "http://127.0.0.1:44922";
+                      inherit mirrorFlakeRegistry;
+                    };
+                  }
+                ];
+              };
+            plain = (mirrorHost false).config.fegies.ci.nixMirror;
+            withRegistry = (mirrorHost true).config.fegies.ci.nixMirror;
+          in
+          pkgs.runCommand "fegies-ci-nix-mirror-nginx-t" {
+            plainConfig = plain.configFile;
+            registryConfig = withRegistry.configFile;
+          } ''
+            mkdir -p cache
+            ${pkgs.nginx}/bin/nginx -t -p "$PWD" -c "$plainConfig"
+            ${pkgs.nginx}/bin/nginx -t -p "$PWD" -c "$registryConfig"
+            grep -q "max_size=77M" "$plainConfig"
+            grep -q "max_size=77M" "$registryConfig"
+            grep -q "listen 127.0.0.1:4130;" "$registryConfig"
+            grep -q "location = /flake-registry.json" "$registryConfig"
+            touch $out
+          '';
+
+        nix-mirror-runtime =
+          let
+            mirrorHost = lib.nixosSystem {
+              system = "x86_64-linux";
+              modules = [
+                ./modules
+                {
+                  fegies.ci.nixMirror = {
+                    enable = true;
+                    # loopback stub bound by the python test fixture
+                    upstream = "http://127.0.0.1:44921";
+                    maxCacheSize = "77M";
+                  };
+                }
+              ];
+            };
+            mirrorCfg = mirrorHost.config.fegies.ci.nixMirror;
+          in
+          pkgs.runCommand "fegies-ci-nix-mirror-runtime-check" {
+            FEGIES_NGINX_BIN = "${pkgs.nginx}/bin/nginx";
+            FEGIES_NIX_MIRROR_CONFIG = mirrorCfg.configFile;
+            FEGIES_NIX_MIRROR_PORT = toString mirrorCfg.port;
+            FEGIES_NIX_MIRROR_STUB_PORT = "44921";
+            FEGIES_NIX_MIRROR_URL = mirrorCfg.mirrorUrl;
+          } ''
+            cp -r ${./tests} tests
+            chmod -R u+w tests
+            ${pkgs.python3}/bin/python3 -m unittest discover -s tests \
+              -p 'test_nix_mirror.py' -v
+            # Materialize for the standalone unittest fallback
+            # (tests/test_nix_mirror.py under `nix develop`).
+            mkdir -p $out/bin
+            cp "$FEGIES_NIX_MIRROR_CONFIG" $out/nginx.conf
+            printf '%s\n' "$FEGIES_NIX_MIRROR_PORT" > $out/mirror-port
+            printf '%s\n' "$FEGIES_NIX_MIRROR_STUB_PORT" > $out/stub-port
+            printf '%s\n' "$FEGIES_NIX_MIRROR_URL" > $out/mirror-url
+            ln -s "$FEGIES_NGINX_BIN" $out/bin/nginx
+          '';
       };
     };
 }
