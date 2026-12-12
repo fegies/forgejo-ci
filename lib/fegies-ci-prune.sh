@@ -7,7 +7,7 @@
 #
 # Why a host-side ledger? Forgejo's runner list API (swagger `ActionRunner`)
 # exposes NO registration timestamp — only {id, uuid, name, status, …}. So the
-# ledger "<id> <epoch> <slot>" written by lib/fegies-ci-register.sh is the
+# ledger "<id> <epoch> <slot-instance>" written by lib/fegies-ci-register.sh is the
 # source of truth for what is stale. The runner list API is only used to
 # decide whether a ledger's runner still exists server-side.
 #
@@ -15,8 +15,11 @@
 #   FEGIES_FORGEJO_URL        required — Forgejo base URL
 #   FEGIES_ORG                default "fegies"
 #   FEGIES_RUNNER_TOKEN_FILE  default "$CREDENTIALS_DIRECTORY/runner-token"
-#   FEGIES_NAME_PREFIX        default "fegies-ci-slot-" — safety belt: only
-#                             DELETE runners whose server-side name matches
+#   FEGIES_NAME_PREFIX        default "fegies-ci-" — safety belt: only DELETE
+#                             runners whose server-side name matches. Covers
+#                             BOTH naming schemes: org-scope slots register
+#                             as "fegies-ci-slot-<n>" and repo-scoped slots
+#                             (WORKSTREAM B) as "fegies-ci-<repo>-<n>".
 #   FEGIES_MAX_AGE            default "24h" — ledger age after which a
 #                             still-registered runner is deleted ([0-9]+[smhd])
 #   FEGIES_LEDGER_FILE        default "/var/lib/fegies-ci-pool/registered-runners"
@@ -43,7 +46,10 @@ warn_stop() {
 # --- env ---------------------------------------------------------------------
 
 FEGIES_ORG="${FEGIES_ORG:-fegies}"
-FEGIES_NAME_PREFIX="${FEGIES_NAME_PREFIX:-fegies-ci-slot-}"
+# WORKSTREAM B: repo-scoped runners are named "fegies-ci-<repo>-<n>" (org
+# scope keeps "fegies-ci-slot-<n>"), so the safety-belt default moved to the
+# common prefix.
+FEGIES_NAME_PREFIX="${FEGIES_NAME_PREFIX:-fegies-ci-}"
 FEGIES_MAX_AGE="${FEGIES_MAX_AGE:-24h}"
 FEGIES_LEDGER_FILE="${FEGIES_LEDGER_FILE:-/var/lib/fegies-ci-pool/registered-runners}"
 FEGIES_KEEP_LEDGER="${FEGIES_KEEP_LEDGER:-500}"
