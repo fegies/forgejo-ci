@@ -61,7 +61,32 @@
           qemu_kvm
           socat
           util-linux
+          git
         ];
+      };
+
+      # End-to-end check harness entry point:
+      #   nix run .#e2e
+      # Builds the runner VM image, boots it under KVM against the mock
+      # Forgejo + a real cache server, and asserts the full chain (see
+      # tests/run-e2e.sh). Runs OUTSIDE the sandbox: it needs /dev/kvm, the
+      # nix CLI for image builds, and loopback ports.
+      apps.${system}.e2e = {
+        type = "app";
+        program = builtins.toString (pkgs.writeShellScript "fegies-ci-e2e" ''
+          export PATH="${lib.makeBinPath [
+            pkgs.python3
+            pkgs.curl
+            pkgs.jq
+            pkgs.shellcheck
+            pkgs.qemu_kvm
+            pkgs.socat
+            pkgs.util-linux
+            pkgs.nix
+            pkgs.git
+          ]}:''${PATH:-}"
+          exec ${./tests/run-e2e.sh}
+        '');
       };
 
       checks.${system} = {
