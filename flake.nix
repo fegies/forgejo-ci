@@ -48,6 +48,8 @@
         # Convenience default image; usually you reference this from
         # fegies.ci.pool.image or build your own with lib.mkRunnerImage.
         ci-vm = mkRunnerImage { };
+        # Exposed for the test harness (harness runs cache-server host-side).
+        forgejo-runner = pkgs.forgejo-runner;
       };
 
       devShells.${system}.default = pkgs.mkShell {
@@ -68,6 +70,27 @@
         } ''
           echo "fegies-ci host config: $unitCount systemd units evaluated"
           test "$unitCount" -gt 40
+          touch $out
+        '';
+
+        # systemd never auto-instantiates templates: assert the pool module
+        # installed one want-linked unit per configured slot.
+        pool-autostart-wiring = pkgs.runCommand "fegies-ci-pool-autostart-check" {
+          expectedSlots = toString testHost.config.fegies.ci.pool.slots;
+          instanceUnits = toString (lib.length (
+            lib.filter
+              (u: lib.hasPrefix "fegies-ci-pool@" u && u != "fegies-ci-pool@.service")
+              (lib.attrNames testHost.config.systemd.units)
+          ));
+          allWanted = toString (lib.all
+            (i: (
+              (testHost.config.systemd.units."fegies-ci-pool@${toString i}.service".wantedBy or [ ]) != [ ]
+            ))
+            (lib.range 1 testHost.config.fegies.ci.pool.slots));
+        } ''
+          echo "expected $expectedSlots slot instances, found $instanceUnits, all wantedBy wired: $allWanted"
+          test "$allWanted" = 1
+          test "$instanceUnits" = "$expectedSlots"
           touch $out
         '';
       };

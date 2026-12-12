@@ -93,6 +93,17 @@ in
       description = "Number of concurrent runner VMs, i.e. the CI concurrency limit.";
     };
 
+    autostart = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Start slots 1..slots automatically at boot. systemd does not
+        auto-instantiate templates, so this adds the per-instance units
+        explicitly; set false to manage slots by hand (`systemctl start
+        fegies-ci-pool@1`).
+      '';
+    };
+
     image = mkOption {
       type = types.package;
       description = ''
@@ -258,6 +269,17 @@ in
         # /dev/kvm is required — PrivateDevices must stay off.
       };
     };
+
+    # systemd does not auto-start template instances: `wantedBy` on the
+    # `@.service` template only installs the template. Add one want link per
+    # slot so the warm pool of N VMs comes up with the system.
+    systemd.units = mkIf cfg.autostart (lib.listToAttrs (
+      map
+        (i: lib.nameValuePair "fegies-ci-pool@${toString i}.service" {
+          wantedBy = [ "multi-user.target" ];
+        })
+        (lib.range 1 cfg.slots)
+    ));
 
     systemd.services."fegies-ci-pool-reset" = {
       description = "Reset failed state of fegies-ci-pool@ slots (self-heal burned StartLimitBurst)";
