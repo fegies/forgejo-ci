@@ -4,8 +4,9 @@
 # disk image via upstream's nixos/lib/make-disk-image.nix. The result is a
 # derivation whose .qcow2 is the VM root disk; fegies.ci.pool.image expects it.
 #
-# NOTE: untested scaffold (2026-12-12) — see docs/PLAN.md §6 (smoke test
-# first: nested-KVM + boot check) before use.
+# NOTE: the image builds and boots (e2e harness: ~6 s to the runner poll
+# after this file gained the virtio initrd modules + guest runner PATH); the
+# nested-KVM smoke test inside the job VM remains a §7 gate.
 {
   # The nixpkgs flake to build against. Defaults to this flake's pin
   # (final: nixos-26.11); override to track the consumer's nixpkgs instead.

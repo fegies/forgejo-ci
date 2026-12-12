@@ -15,8 +15,9 @@
 # The org API token never leaves the host: it enters the unit via
 # LoadCredential and its only consumer is the registration curl.
 #
-# NOTE: untested against a live Forgejo (2026-12-12) — see docs/PLAN.md §6
-# (rollout smoke tests) before production use.
+# NOTE: scripts + slot wiring verified against the mock Forgejo (tests/ + the
+# e2e harness — register, boot, poll, poweroff); register against a REAL
+# Forgejo (incl. PAT scopes) remains a docs/PLAN.md §7 gate before production.
 
 {
   config,

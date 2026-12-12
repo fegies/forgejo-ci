@@ -4,7 +4,9 @@
 # image; importing it on a real host is pointless. The VM performs exactly one
 # job (forgejo-runner one-job, ephemeral semantics) and powers off afterwards.
 #
-# NOTE: untested scaffold (2026-12-12) — see docs/PLAN.md §6 before use.
+# NOTE: guest config exercised end-to-end by the e2e harness (boot → seed
+# read → config render → runner poll → poweroff; see docs/PLAN.md §7);
+# executing a REAL Forgejo task (`one-job` receiving a job) remains a §7 gate.
 {
   config,
   lib,

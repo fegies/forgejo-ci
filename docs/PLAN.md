@@ -209,18 +209,37 @@ forgejo-runner v13.3.0, live Forgejo v15.0.12):
   `X-Total-Count`, no registration timestamps) matches the live v15.0.12
   swagger — hence the host-side ledger
   (`/var/lib/fegies-ci-pool/registered-runners`).
-- The e2e harness is **in flight at doc time** and lands behind
-  `nix run .#e2e`: boots the built image under qemu and drives register →
-  boot → one-job against the mock Forgejo with the real scripts. Recorded
-  here as the harness entry point; its result gets logged in this section
-  once a run is green — until then, treat e2e as unverified.
+- The e2e harness behind `nix run .#e2e` is **green** (two consecutive runs,
+  ~91–92 s each): builds the image, boots it under KVM in its own nix sandbox
+  (auto-falls back from `direct` when the calling shell cannot open
+  `/dev/kvm`), drives `lib/fegies-ci-register.sh` against the mock Forgejo,
+  boots the guest (`lib/fegies-ci-boot.sh`), and asserts: boot completion
+  (~6 s; image now carries virtio initrd drivers — the pre-fix image fell
+  into the initrd emergency shell), guest-agent chardev pair, 3–5 runner
+  polls within 10 s (`fetch_interval: 3s`) via the connect-protocol stub, and
+  the absence of `cannot init cache proxy` / `unsupported secret URL` /
+  `jq: command not found` failure modes in the guest journal — plus the
+  shutdown paths: graceful ACPI powerdown via the qemu monitor (guest
+  journal decoded offline from the overlay proves systemd went down cleanly)
+  and the SIGTERM kill path (qemu gone in ≤1 s). Run-to-run variation so far:
+  ~1 s. This validates register/boot/poll/poweroff end-to-end *with a mock
+  Forgejo*; the two image bugs the harness exposed (missing virtio initrd
+  modules, missing `jq` on the guest runner unit's PATH) are fixed in
+  `lib/mk-runner-image.nix`.
 
 **Still to verify live** — the true gates before production use (per-host
 prerequisites: [`PRODUCTION.md`](PRODUCTION.md)):
 
-- grub boots **unattended under real serial** (`console=ttyS0`,
-  `boot.loader.timeout = 0`) — directly exercised by the e2e harness's boot
-  step; mark verified once a green `nix run .#e2e` includes it.
+- ~~grub boots **unattended under real serial**~~ — verified by the e2e
+  harness (boot completes and the runner polls with a real console-ttyS0
+  log; the harness accepts `Network` + `Login Prompts` targets plus live
+  poller evidence because a forever-polling one-shot wanted by
+  `multi-user.target` suppresses the final banner on ttyS0).
+- **qemu-guest-agent sync**: the host sees the guest-agent chardev socket
+  appear, but the in-guest agent stayed silent during the e2e runs (shutdown
+  was driven via ACPI/`system_powerdown`, exit 0 within 1–2 s — entirely
+  adequate, since the VM also self-powers-off). Worth one look if
+  host-initiated *agent-mediated* commands are ever wanted.
 - **Nested KVM inside the job VM** (host `kvm_intel nested=1` + `-cpu host`,
   `/dev/kvm` visible in the guest, no device-cgroup denials) — the
   requirement the whole design leans on.

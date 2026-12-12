@@ -6,10 +6,10 @@
 # Server-side scoping (per repository, PR write isolation) and retention
 # (7d unused / 30d absolute) are built into forgejo-runner.
 #
-# NOTE: untested scaffold (2026-12-12) — see docs/PLAN.md §6 before use.
-# TODO(verify): bind address of `cache-server` (guest VMs reach the host via
-# the slirp gateway 10.0.2.2 → host loopback; if it binds all interfaces, a
-# host firewall rule limiting inbound :port keeps it private).
+# NOTE: config verified against runner 13.3.0 (`host` binds 127.0.0.1
+# empirically; slirp keeps guests working via 10.0.2.2 → host loopback) and
+# exercised from the e2e harness (loopback listen-assertion). A full
+# actions/cache round trip remains a §7 gate.
 {
   config,
   lib,

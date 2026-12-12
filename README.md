@@ -6,7 +6,9 @@ VM per build job**, host-managed, with a controlled shared build cache.
 - Design rationale and rollout plan: [`docs/PLAN.md`](docs/PLAN.md)
 - based on **stable nixpkgs** (`nixos-26.11`)
 - status (2026-12-12): `nix flake check` green (incl. both wiring checks), 30
-  unit tests green — see [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation);
+  unit tests green, and the e2e harness **green** (`nix run .#e2e`, real KVM
+  boot of the runner image against a mock Forgejo, 2× ~91 s) — see
+  [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation);
   remaining live gates + per-host pre-roll checklist: [`docs/PRODUCTION.md`](docs/PRODUCTION.md)
 
 ## How it works
@@ -39,7 +41,7 @@ cache binds to host loopback, and the secret is rotated periodically — see the
 ```bash
 nix flake check                                          # wiring checks + image eval
 nix develop -c python3 -m unittest discover -s tests -v  # 30 contract tests vs. a mock Forgejo
-nix run .#e2e                                            # e2e harness (real qemu boot) — in flight
+nix run .#e2e                                            # e2e harness — real KVM boot chain (expects /dev/kvm)
 ```
 
 `tests/` mocks the Forgejo v15.0.12 Actions API and runs the real
