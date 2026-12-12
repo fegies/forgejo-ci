@@ -5,8 +5,10 @@
 # derivation whose .qcow2 is the VM root disk; fegies.ci.pool.image expects it.
 #
 # NOTE: the image builds and boots (e2e harness: ~6 s to the runner poll
-# after this file gained the virtio initrd modules + guest runner PATH); the
-# nested-KVM smoke test inside the job VM remains a §7 gate.
+# after the virtio initrd modules landed; the guest runner unit's `path` —
+# also required for the pre-image boot — lives in modules/vm-image.nix now,
+# single-owner with the unit); the nested-KVM smoke test inside the job VM
+# remains a §7 gate.
 {
   # The nixpkgs flake to build against. Defaults to this flake's pin
   # (final: nixos-26.11); override to track the consumer's nixpkgs instead.
@@ -48,21 +50,6 @@ let
             "virtio_rng"
           ];
         }
-        # The fegies-ci-runner ExecStart script binds `jq`, `sed`, `chmod`,
-        # `mkdir` and `systemctl` by PATH lookup, and the internally-defined
-        # unit never sets `path` (systemd's default PATH is /usr/bin:/bin on
-        # NixOS, where only coreutils-linked wrapper bins live) — with the
-        # image as defined the unit instantaneously died with
-        # "jq: command not found" and ExecStopPost powered the VM off.
-        # Give the unit the tools its script actually shells out to.
-        ({ pkgs, ... }: {
-          systemd.services.fegies-ci-runner.path = with pkgs; [
-            coreutils
-            gnused
-            jq
-            systemd
-          ];
-        })
       ]
       ++ extraModules;
   };

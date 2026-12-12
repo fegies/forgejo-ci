@@ -28,16 +28,39 @@
               enable = true;
               secretFile = pkgs.writeText "dummy-cache-secret" "dummy";
             };
+            fegies.ci.atticCache = {
+              enable = true;
+              secretFile = pkgs.writeText "dummy-attic-secret"
+                "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=dummy-attic-secret";
+            };
             fegies.ci.pool = {
               enable = true;
-              slots = 2;
               image = self.packages.${system}.ci-vm;
               forgejo.runnerTokenFile = pkgs.writeText "dummy-token" "dummy";
               cacheSecretFile = pkgs.writeText "dummy-cache-secret" "dummy";
+              # WORKSTREAM B: the pool is per-repo — two repos, 2+1 slots.
+              repos = [
+                {
+                  name = "project-slack";
+                  slots = 2;
+                  runnerTokenFile = pkgs.writeText "slack-token" "slack";
+                }
+                {
+                  name = "projectMercury";
+                  slots = 1;
+                  runnerTokenFile = pkgs.writeText "mercury-token" "mercury";
+                }
+              ];
             };
           }
         ];
       };
+
+      # repo.name → slot instance names, the canonical instance inventory
+      # (used by both pool-autostart-wiring and pool-repo-scoping).
+      poolInstances = lib.concatMap
+        (r: lib.map (i: "${r.name}.${toString i}") (lib.range 1 r.slots))
+        testHost.config.fegies.ci.pool.repos;
     in
     {
       nixosModules.default = ./modules;
@@ -103,25 +126,183 @@
         '';
 
         # systemd never auto-instantiates templates: assert the pool module
-        # installed one want-linked unit per configured slot.
+        # installed one want-linked unit per configured repo × per-repo slot
+        # (WORKSTREAM B instance encoding: fegies-ci-pool@<repo>.<n>).
         pool-autostart-wiring = pkgs.runCommand "fegies-ci-pool-autostart-check" {
-          expectedSlots = toString testHost.config.fegies.ci.pool.slots;
-          instanceUnits = toString (lib.length (
-            lib.filter
-              (u: lib.hasPrefix "fegies-ci-pool@" u && u != "fegies-ci-pool@.service")
-              (lib.attrNames testHost.config.systemd.units)
+          expected = lib.concatStringsSep " " (lib.sort (a: b: a < b) poolInstances);
+          actual = lib.concatStringsSep " " (lib.sort (a: b: a < b) (
+            lib.map
+              (u: lib.removePrefix "fegies-ci-pool@" (lib.removeSuffix ".service" u))
+              (lib.filter
+                (u: lib.hasPrefix "fegies-ci-pool@" u && u != "fegies-ci-pool@.service")
+                (lib.attrNames testHost.config.systemd.units))
           ));
           allWanted = toString (lib.all
-            (i: (
-              (testHost.config.systemd.units."fegies-ci-pool@${toString i}.service".wantedBy or [ ]) != [ ]
-            ))
-            (lib.range 1 testHost.config.fegies.ci.pool.slots));
+            (n: (testHost.config.systemd.units."fegies-ci-pool@${n}.service".wantedBy or [ ]) != [ ])
+            poolInstances);
         } ''
-          echo "expected $expectedSlots slot instances, found $instanceUnits, all wantedBy wired: $allWanted"
+          echo "expected $expected instance units, found $actual, all wantedBy wired: $allWanted"
           test "$allWanted" = 1
-          test "$instanceUnits" = "$expectedSlots"
+          test "$actual" = "$expected"
           touch $out
         '';
+
+        # WORKSTREAM B: repo-scope plumbing — the slot wrapper exports the
+        # instance split (repo / numeric slot) plus per-repo credentials, and
+        # the register contract straddles BOTH endpoints (org default,
+        # repo-scoped when FEGIES_REPO handles it).
+        pool-repo-scoping = pkgs.runCommand "fegies-ci-pool-repo-scoping-check" {
+          nativeBuildInputs = [ pkgs.gnugrep pkgs.coreutils ];
+          execStart = testHost.config.systemd.services."fegies-ci-pool@".serviceConfig.ExecStart;
+          registerScript = ./lib/fegies-ci-register.sh;
+          atticing = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_ATTIC_ADM or "";
+        } ''
+          set -euo pipefail
+          wrapper="$(printf '%s' "$execStart" | cut -d' ' -f1)"
+          echo "slot wrapper: $wrapper"
+
+          # per-instance repo/slot split + per-repo credential + instance-ID
+          # ledger column landed in the wrapper
+          grep -q 'FEGIES_REPO=' "$wrapper"
+          grep -q 'FEGIES_SLOT_INSTANCE=' "$wrapper"
+          grep -q 'runner-token-' "$wrapper"
+
+          # register straddles org default + repo-scoped endpoint
+          grep -q '/api/v1/repos/' "$registerScript"
+          grep -q '/api/v1/orgs/' "$registerScript"
+
+          # attic env wired into the pool units (atticCache enabled above)
+          test -n "$atticing"
+          echo "pool attic env: $atticing (repo-scoped, guest-side URLs via pool.atticServerUrl)"
+          touch $out
+        '';
+
+        # Sandbox-safe subset of an attic round-trip (the mission's
+        # atticd-roundtrip, minus the one half the build sandbox cannot do):
+        # boot atticd with a throwaway config + sqlite + local storage on
+        # loopback, mint a scope-limited token via atticd-atticadm, create
+        # the per-repo cache, then assert both sides of what the guests use:
+        # `attic cache info`'s Public Key line (bootstrap parse target) and
+        # the substituter endpoint GET /<cache>/nix-cache-info (public, no
+        # token).
+        #
+        # `attic push --no-closure` CANNOT run against the nix build
+        # sandbox: it needs a registered Nix store, but the sandbox mounts
+        # /nix/store read-only and has no /nix/var, so libnix falls back to
+        # an EMPTY chroot store in which no real store path is "valid"
+        # (verified against this pin's attic: everything up to and including
+        # `attic cache create` works in-sandbox, only the push half fails).
+        # The full round-trip (incl. NAR push + /nar fetch) therefore lives
+        # as an OPT-IN unittest — tests/test_scripts.py::AtticdRoundTripTests,
+        # gated on FEGIES_TEST_ATTICD_ROUNDTRIP=1 on a host shell with
+        # /nix/var (e.g. inside `nix develop`).
+        atticd-roundtrip = pkgs.runCommand "fegies-ci-atticd-roundtrip" {
+          nativeBuildInputs = with pkgs; [
+            cacert
+            coreutils
+            curl
+            gawk
+            jq
+            openssl
+          ];
+        } ''
+            set -euo pipefail
+            atticd="${pkgs.attic-server}/bin/atticd"
+            atticadm="${pkgs.attic-server}/bin/atticadm"
+            attic="${pkgs.attic-client}/bin/attic"
+            # attic's client uses rustls-platform-verifier: without the
+            # system trust store (this is the nix sandbox) it refuses to
+            # build its HTTP client at all — feed it the bundle explicitly.
+            export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            export NIX_SSL_CERT_FILE="$SSL_CERT_FILE"
+            # Keep libnix from falling back to an EMPTY chroot store (the
+            # sandbox has no /nix/var) — `attic push` then treats real store
+            # paths as invalid. State under $PWD keeps everything in the
+            # sandbox and the store dir stays /nix/store (read-only here,
+            # which is all `attic push` reads: NAR serialization + hash).
+            export NIX_STATE_DIR="$PWD/nix-var/nix/state"
+            export NIX_CONF_DIR="$PWD/nix-var/nix/conf"
+            mkdir -p "$NIX_STATE_DIR" "$NIX_CONF_DIR"
+            export NIX_STORE_DIR="${builtins.storeDir}"
+
+            export HOME="$PWD/home"
+            mkdir -p "$HOME" "$PWD/storage" "$PWD/nix-var/nix"
+
+            cat > "$PWD/atticd.toml" <<EOF
+            listen = "127.0.0.1:4139"
+            allowed-hosts = ["127.0.0.1:4139"]
+            [database]
+            url = "sqlite://$PWD/attic.db?mode=rwc"
+            [storage]
+            type = "local"
+            path = "$PWD/storage"
+            [chunking]
+            nar-size-threshold = 65536
+            min-size = 16384
+            avg-size = 65536
+            max-size = 262144
+            EOF
+
+            export ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64="$(openssl genrsa -traditional 4096 | base64 -w0)"
+
+            "$atticd" -f "$PWD/atticd.toml" --mode monolithic &
+            atticd_pid=$!
+            trap 'kill "$atticd_pid" 2>/dev/null || true' EXIT
+
+            code=""
+            for _ in $(seq 1 120); do
+              code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4139/ || true)"
+              if [ -n "$code" ] && [ "$code" != 000 ]; then
+                break
+              fi
+              sleep 0.5
+            done
+            if [ -z "$code" ] || [ "$code" = 000 ]; then
+              echo "atticd failed to come up on 127.0.0.1:4139" >&2
+              exit 1
+            fi
+            echo "atticd listens (root path answered HTTP $code)"
+
+            token="$(
+              "$atticadm" -f "$PWD/atticd.toml" make-token \
+                --sub fegies-ci-roundtrip --validity 1h \
+                --pull demo --push demo --create-cache demo
+            )"
+            [ -n "$token" ]
+
+            # attic CLI auth is config-file-only; the config carries the token.
+            xdg="$PWD/attic-xdg"
+            mkdir -p "$xdg/attic"
+            chmod 700 "$xdg" "$xdg/attic"
+            export XDG_CONFIG_HOME="$xdg"
+            cat > "$xdg/attic/config.toml" <<EOF
+            default-server = "fleet"
+            [servers.fleet]
+            endpoint = "http://127.0.0.1:4139/"
+            token = "$token"
+            EOF
+
+            "$attic" cache create demo --public
+
+            # Idempotent replay: `attic cache info` succeeds for an existing
+            # cache (what fegies-ci-attic-bootstrap relies on).
+            "$attic" cache info demo >/dev/null 2>&1
+
+            # The bootstrap parse target: Public Key on the info output.
+            info="$("$attic" cache info demo 2>&1)"
+            printf 'cache info:\n%s\n' "$info"
+            public_key="$(printf '%s\n' "$info" | awk '/Public Key:/ { sub(/^.*Public Key:[ \t]*/, ""); print; exit }')"
+            [ -n "$public_key" ] && [ "$(printf '%s' "$public_key" | grep -c ':')" = 1 ]
+
+            # The substituter endpoint the guests' nix.conf hits (public
+            # cache ⇒ no token, no auth).
+            nci="$(curl -sf http://127.0.0.1:4139/demo/nix-cache-info)"
+            printf 'nix-cache-info: %s\n' "$nci"
+            grep -q 'StoreDir' <<<"$nci"
+
+            echo "fegies-ci atticd wiring (sandbox-safe round-trip subset): OK"
+            touch "$out"
+          '';
       };
     };
 }

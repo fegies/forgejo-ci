@@ -1,5 +1,13 @@
 # Host-side pool of per-job runner VMs.
 #
+# WORKSTREAM B: the pool is PER-REPO. Each configured repo
+# (`fegies.ci.pool.repos`) gets its own warm-pool slots, registered through
+# the repo-scoped registration API with a repo-pinned PAT — a slot can only
+# ever pick up that repo's jobs, and its VM seed carries attic cache fields
+# scoped to that same repo (see modules/attic-cache.nix). systemd instances
+# are encoded `fegies-ci-pool@<repo>.<n>` (repo names exclude `.` by option
+# validation, so the wrapper can split `repo.slot` on the dot).
+#
 # Each slot (systemd template instance) registers an *ephemeral* Forgejo
 # runner via the v15 HTTP API, boots a per-job VM with that seed, and recycles
 # once the VM exits (Forgejo de-registers the runner server-side after the
@@ -13,7 +21,8 @@
 # environment variables here, and no nix-store path leaks into the scripts.
 #
 # The org API token never leaves the host: it enters the unit via
-# LoadCredential and its only consumer is the registration curl.
+# LoadCredential and its only consumer is the registration curl. Repo PATs
+# (one per repo entry) ride along as their own LoadCredentials.
 #
 # NOTE: scripts + slot wiring verified against the mock Forgejo (tests/ + the
 # e2e harness — register, boot, poll, poweroff); register against a REAL
@@ -28,27 +37,41 @@
 
 let
   inherit (lib)
+    concatMap
     mkIf
     mkOption
+    optionalAttrs
+    range
+    toString
     types
     ;
   cfg = config.fegies.ci.pool;
+  # Cross-module: attic seed wiring is optional — the pool runs attic-less
+  # (mirror/upstream fallback inside the guest) when fegies.ci.atticCache is
+  # disabled.
+  attic = config.fegies.ci.atticCache;
+  atticEnabled = attic.enable or false;
 
   # Plain shell scripts (all tools resolved via PATH inside them).
   registerScript = ./../lib/fegies-ci-register.sh;
   bootScript = ./../lib/fegies-ci-boot.sh;
 
-  # Thin per-slot launcher: validate %i, prepare dirs, hand over to the two
-  # scripts with per-slot env. Everything else comes from the unit's
+  # Thin per-slot launcher: validate %i (<repo>.<n> — repo names carry no
+  # dot by option validation), prepare dirs, hand over to the two scripts
+  # with per-instance env. Everything else comes from the unit's
   # `environment` (option values) or from the scripts' own defaults.
   slotWrapper = pkgs.writeShellScript "fegies-ci-pool-slot" ''
     set -euo pipefail
 
-    slot="''${1:-}"
-    if [[ ! "$slot" =~ ^[0-9]+$ ]]; then
-      echo "fegies-ci: invalid slot '$slot' (must match ^[0-9]+\$)" >&2
+    instance="''${1:-}"
+    if [[ ! "$instance" =~ ^[a-zA-Z0-9_-]+\.[0-9]+$ ]]; then
+      echo "fegies-ci: invalid instance '$instance' (must match ^[a-zA-Z0-9_-]+\.[0-9]+\$)" >&2
       exit 1
     fi
+    # Split on the dot: repo names have none (fegies.ci.pool.repos.name
+    # validates ^[a-zA-Z0-9_-]+$).
+    slot="''${instance##*.}"
+    repo="''${instance%.*}"
 
     workdir="''${FEGIES_WORKDIR:-/run/fegies-ci-pool}"
     statedir="''${FEGIES_STATEDIR:-/var/lib/fegies-ci-pool}"
@@ -57,11 +80,17 @@ let
 
     # Stale sockets from a previous slot run make qemu fail to bind its
     # chardevices — always start from a clean slate.
-    rm -f "$workdir/ga-$slot.sock" "$workdir/monitor-$slot.sock"
+    rm -f "$workdir/ga-$instance.sock" "$workdir/monitor-$instance.sock"
 
     # 1. Register an ephemeral runner + write the seed JSON (and ledger line).
+    #    Repo scope ⇒ the per-repo PAT credential and "fegies-ci-<repo>-<n>"
+    #    runner naming; FEGIES_SLOT stays the numeric slot (attic token
+    #    subject), FEGIES_SLOT_INSTANCE feeds the ledger's third column.
     FEGIES_SLOT="$slot"
-    FEGIES_SEED_OUT="$workdir/seed-$slot.json"
+    FEGIES_REPO="$repo"
+    FEGIES_SLOT_INSTANCE="$instance"
+    FEGIES_RUNNER_TOKEN_FILE="''${CREDENTIALS_DIRECTORY:-}/runner-token-$repo"
+    FEGIES_SEED_OUT="$workdir/seed-$instance.json"
     FEGIES_LEDGER_FILE="$statedir/registered-runners"
     "${registerScript}"
 
@@ -69,9 +98,10 @@ let
     #    execs qemu, so qemu ends up as PID 1 of this unit.
     export FEGIES_SLOT
     FEGIES_SEED="$FEGIES_SEED_OUT"
-    FEGIES_OVERLAY="$statedir/overlay-$slot.qcow2"
-    FEGIES_QEMU_GA_SOCKET="$workdir/ga-$slot.sock"
-    FEGIES_MONITOR_SOCKET="$workdir/monitor-$slot.sock"
+    FEGIES_OVERLAY="$statedir/overlay-$instance.qcow2"
+    FEGIES_QEMU_GA_SOCKET="$workdir/ga-$instance.sock"
+    FEGIES_MONITOR_SOCKET="$workdir/monitor-$instance.sock"
+    FEGIES_VM_NAME="fegies-ci-$instance"
     exec "${bootScript}"
   '';
 
@@ -88,20 +118,55 @@ in
   options.fegies.ci.pool = {
     enable = lib.mkEnableOption "the per-job VM runner pool (ephemeral runners)";
 
-    slots = mkOption {
-      type = types.ints.positive;
-      default = 2;
-      description = "Number of concurrent runner VMs, i.e. the CI concurrency limit.";
+    repos = mkOption {
+      default = [ ];
+      type = types.listOf (types.submodule {
+        options = {
+          name = mkOption {
+            type = types.strMatching "^[a-zA-Z0-9_-]+$";
+            description = ''
+              Forgejo repository (must live under `forgejo.org`). No `.` is
+              allowed: the systemd instance is encoded `<repo>.<slot>` and the
+              slot wrapper splits on that dot.
+            '';
+          };
+          slots = mkOption {
+            type = types.ints.positive;
+            default = 1;
+            description = ''
+              Warm-pool VM slots for this repo — the per-repo CI concurrency
+              budget (the org-wide `slots` option of the pre-WORKSTREAM-B pool
+              was superseded by this per-repo setting).
+            '';
+          };
+          runnerTokenFile = mkOption {
+            type = types.path;
+            description = ''
+              File containing a PAT scoped to THIS repo's Actions admin
+              (POST /api/v1/repos/{owner}/{repo}/actions/runners). Host-side
+              only, LoadCredential'ed as `runner-token-<repo>`; never enters
+              a VM.
+            '';
+          };
+        };
+      });
+      description = ''
+        Repositories served by this pool, one warm-pool slot group each.
+        Every VM slot registers via the repo-scoped registration API with
+        repo-pinned credentials, so a VM can only ever pick up jobs for its
+        repo — and only that repo's attic cache
+        (fegies.ci.atticCache synthesizes its cache list from these names).
+      '';
     };
 
     autostart = mkOption {
       type = types.bool;
       default = true;
       description = ''
-        Start slots 1..slots automatically at boot. systemd does not
-        auto-instantiate templates, so this adds the per-instance units
+        Start one instance per repo × slot automatically at boot. systemd does
+        not auto-instantiate templates, so this adds the per-instance units
         explicitly; set false to manage slots by hand (`systemctl start
-        fegies-ci-pool@1`).
+        fegies-ci-pool@<repo>.1`).
       '';
     };
 
@@ -121,16 +186,31 @@ in
       org = mkOption {
         type = types.str;
         default = "fegies";
-        description = "Organization scope for runner registration (org-level runner visibility).";
+        description = "Organization scope for runner registration (org- and repo-scoped endpoints both live under it).";
       };
       runnerTokenFile = mkOption {
         type = types.path;
         description = ''
-          File containing an org API token allowed to register runners
-          (POST /orgs/{org}/actions/runners). Host-side only; never enters a VM.
-          TODO(verify): minimal token scopes (write:action / write:organization).
+          Org API token for the HOST-side housekeeping keyed off this org:
+          fegies-ci-prune lists/deletes /api/v1/orgs/{org}/actions/runners —
+          the per-repo runner PATs below must not, so this stays separate.
+          TODO(verify): minimal token scopes (write:action / write:organization);
+          TODO(live): confirm an org-level runner list also includes repo-level
+          runners (the mock models it as such).
         '';
       };
+    };
+
+    atticServerUrl = mkOption {
+      type = types.str;
+      default = "http://10.0.2.2:4130";
+      description = ''
+        Base URL of the fleet attic server as seen *from inside a job VM*
+        (slirp gateway → host loopback) — must match
+        `fegies.ci.atticCache.port`. The pool only uses it to build the VM
+        seed's `nix_cache_url = <base>/<repo>`; no host-side process dials
+        it (the attic module's own bootstrap dials 127.0.0.1:port).
+      '';
     };
 
     cacheSecretFile = mkOption {
@@ -201,7 +281,7 @@ in
       ];
 
       # Option values are wired as env (the lib/*.sh scripts read exactly
-      # these names); the wrapper only adds per-slot paths on top.
+      # these names); the wrapper only adds per-repo/per-slot paths on top.
       # FEGIES_WORKDIR / FEGIES_STATEDIR mirror the RuntimeDirectory /
       # StateDirectory below.
       environment = {
@@ -217,6 +297,20 @@ in
         FEGIES_CPU = cfg.cpu;
         FEGIES_WORKDIR = "/run/fegies-ci-pool";
         FEGIES_STATEDIR = "/var/lib/fegies-ci-pool";
+      } // optionalAttrs atticEnabled {
+        # Attic (fegies.ci.atticCache enabled): mint a repo-scoped push/pull
+        # token at slot start. FEGIES_ATTIC_ADM is an atticd-atticadm
+        # wrapper (does network-free local signing; it loads
+        # fegies.ci.atticCache.secretFile per invocation so the RS256 secret
+        # never lands in this unit's env/payload); FEGIES_ATTIC_SERVER_URL
+        # is the GUEST-side base URL (slirp), see the atticServerUrl option.
+        FEGIES_ATTIC_ADM = "${attic.admWrapper}/bin/atticd-atticadm";
+        FEGIES_ATTIC_SERVER_URL = cfg.atticServerUrl;
+        FEGIES_ATTIC_KEY_FILE = attic.keyFile;
+        # FEGIES_ATTIC_TOKEN_VALIDITY deliberately not set here: the register
+        # script defaults to 9h, which must exceed the slot's 8h
+        # RuntimeMaxSec (see the invariant comment in
+        # lib/fegies-ci-register.sh).
       };
 
       unitConfig = {
@@ -241,10 +335,17 @@ in
         Group = "fegies-ci-pool";
         StateDirectory = "fegies-ci-pool";
         RuntimeDirectory = "fegies-ci-pool";
-        LoadCredential = [
-          "runner-token:${cfg.forgejo.runnerTokenFile}"
-          "cache-secret:${cfg.cacheSecretFile}"
-        ];
+        LoadCredential =
+          [
+            # Org token: housekeeping fallback (prune), not used by today's
+            # repo-scoped slot registrations — kept so an operator can run an
+            # org-scope slot by hand (wipe FEGIES_REPO from the unit env).
+            "runner-token:${cfg.forgejo.runnerTokenFile}"
+            "cache-secret:${cfg.cacheSecretFile}"
+          ]
+          # Repo-pinned PATs, one credential per configured repo (the wrapper
+          # resolves $CREDENTIALS_DIRECTORY/runner-token-<repo>).
+          ++ map (r: "runner-token-${r.name}:${r.runnerTokenFile}") cfg.repos;
         # File perms / resource caps: per-slot VM RAM must fit inside
         # MemoryMax — bump together with fegies.ci.pool.memory.
         UMask = "0077";
@@ -273,13 +374,15 @@ in
 
     # systemd does not auto-start template instances: `wantedBy` on the
     # `@.service` template only installs the template. Add one want link per
-    # slot so the warm pool of N VMs comes up with the system.
+    # repo × slot so the warm pool of N VMs comes up with the system.
     systemd.units = mkIf cfg.autostart (lib.listToAttrs (
-      map
-        (i: lib.nameValuePair "fegies-ci-pool@${toString i}.service" {
-          wantedBy = [ "multi-user.target" ];
-        })
-        (lib.range 1 cfg.slots)
+      concatMap
+        (repo: map
+          (i: lib.nameValuePair "fegies-ci-pool@${repo.name}.${toString i}.service" {
+            wantedBy = [ "multi-user.target" ];
+          })
+          (range 1 repo.slots))
+        cfg.repos
     ));
 
     systemd.services."fegies-ci-pool-reset" = {

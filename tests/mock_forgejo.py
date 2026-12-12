@@ -6,10 +6,16 @@ pool (`fegies-ci-pool@<slot>`, lib/fegies-ci-*.sh) and an ephemeral
 `forgejo-runner` talk to:
 
     GET    /api/v1/version
-    POST   /api/v1/orgs/{org}/actions/runners          register runner
+    POST   /api/v1/orgs/{org}/actions/runners          register runner (org)
     GET    /api/v1/orgs/{org}/actions/runners          paginated list
     GET    /api/v1/orgs/{org}/actions/runners/{id}     get one runner
     DELETE /api/v1/orgs/{org}/actions/runners/{id}     deregister
+    POST   /api/v1/repos/{owner}/{repo}/actions/runners
+                                                       register runner (repo
+                                                       scope, Forgejo ≥ v15
+                                                       `registerRepoRunner`
+                                                       — same body/response
+                                                       shape as the org route)
     POST   /api/actions/...                            runner connect-protocol
                                                        polling (FetchTask etc.)
     GET    /_inspect/requests                          recorded requests
@@ -247,6 +253,8 @@ class MockState:
 
 _RUNNERS_ITEM_RE = re.compile(r"\A/api/v1/orgs/([^/]+)/actions/runners/([^/]+)\Z")
 _RUNNERS_COLL_RE = re.compile(r"\A/api/v1/orgs/([^/]+)/actions/runners\Z")
+_REPO_RUNNERS_COLL_RE = re.compile(
+    r"\A/api/v1/repos/([^/]+)/([^/]+)/actions/runners\Z")
 
 
 class MockForgejoHandler(BaseHTTPRequestHandler):
@@ -369,6 +377,15 @@ class MockForgejoHandler(BaseHTTPRequestHandler):
             if method in ("GET", "HEAD"):
                 return self._list_runners(path, query)
             return self._method_not_allowed("GET, POST")
+
+        m = _REPO_RUNNERS_COLL_RE.match(path)
+        if m:
+            # Repo scope: register only (the pool registers per repo); the
+            # registry itself is shared, as on a real Forgejo the repo runner
+            # shows up in org-level housekeeping lists.
+            if method == "POST":
+                return self._register_runner(body)
+            return self._method_not_allowed("POST")
 
         m = _RUNNERS_ITEM_RE.match(path)
         if m:
