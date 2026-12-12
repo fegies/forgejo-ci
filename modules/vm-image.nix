@@ -42,7 +42,9 @@ ${concatMapStrings (label: "        - ${label}\n") cfg.labels}
     cache:
       enabled: ${if cfg.cacheEnabled then "true" else "false"}
       external_server: __CACHE_URL__
-      secret_url: /run/fegies-ci/cache-secret
+      # runner 13.x only resolves a `file:` URL here — a bare path fails with
+      # "unsupported secret URL" and silently disables the cache.
+      secret_url: file:/run/fegies-ci/cache-secret
   '';
 in
 {
@@ -194,6 +196,10 @@ in
         # Waiting for a job to be offered must not look like a hang.
         TimeoutStartSec = "0";
         RuntimeDirectory = "fegies-ci";
+        # Belt-and-braces poweroff: ExecStopPost runs even when the runner
+        # script itself fails early (e.g. missing fw_cfg seed) — otherwise the
+        # slot VM hangs until the host's RuntimeMaxSec kills it.
+        ExecStopPost = "${pkgs.systemd}/bin/systemctl --no-block poweroff";
       };
     };
   };

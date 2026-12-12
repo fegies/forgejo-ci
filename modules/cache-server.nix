@@ -32,6 +32,10 @@ let
     cache = {
       dir = "/var/lib/fegies-ci-cache";
       port = cfg.port;
+      # The default binds all interfaces (checked against runner v13.3.0); the
+      # fleet cache must not be reachable from the LAN. Guests reach it anyway
+      # because slirp maps 10.0.2.2 onto host loopback.
+      host = "127.0.0.1";
       # systemd LoadCredential mount; read by the runner at start-up.
       secret_url = "file:$CREDENTIALS_DIRECTORY/cache-secret";
     };
@@ -87,7 +91,14 @@ in
         PrivateTmp = true;
         ProtectHome = true;
         ProtectSystem = "strict";
+        ProtectKernelTunables = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        RestrictSUIDSGID = true;
         CapabilityBoundingSet = "";
+        UMask = "0077";
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"

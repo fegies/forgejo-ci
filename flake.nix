@@ -50,6 +50,18 @@
         ci-vm = mkRunnerImage { };
       };
 
+      devShells.${system}.default = pkgs.mkShell {
+        packages = with pkgs; [
+          python3
+          curl
+          jq
+          shellcheck
+          qemu_kvm
+          socat
+          util-linux
+        ];
+      };
+
       checks.${system} = {
         host-config-wiring = pkgs.runCommand "fegies-ci-host-wiring-check" {
           unitCount = toString (lib.length (lib.attrNames testHost.config.systemd.units));
