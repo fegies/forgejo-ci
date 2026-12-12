@@ -75,7 +75,9 @@ need_host_tool() {
 if ! command -v git >/dev/null 2>&1; then
   die "git is required to locate the repo root — install via nix develop or nix run .#e2e"
 fi
-REPO_ROOT="$(git -C "$SELF_DIR/.." rev-parse --show-toplevel 2>/dev/null || true)"
+# The `nix run .#e2e` app wrapper exports this because the script itself lives
+# in the nix store, where git cannot resolve a repo root.
+REPO_ROOT="${FEGIES_E2E_REPO_ROOT:-$(git -C "$SELF_DIR/.." rev-parse --show-toplevel 2>/dev/null || true)}"
 [ -n "$REPO_ROOT" ] || die "cannot determine the repo root from $SELF_DIR (not a git worktree?)"
 case "$REPO_ROOT" in
   *" "*) die "repo path contains a space, which the sandbox expr cannot carry: $REPO_ROOT" ;;

@@ -85,6 +85,10 @@
             pkgs.nix
             pkgs.git
           ]}:''${PATH:-}"
+          # The script copies itself into the store; hand it the checkout it
+          # should evaluate when invoked via `nix run .#e2e` from inside the
+          # repo, else fall back to its own git-based resolution.
+          export FEGIES_E2E_REPO_ROOT="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
           exec ${./tests/run-e2e.sh}
         '');
       };
