@@ -5,7 +5,9 @@ VM per build job**, host-managed, with a controlled shared build cache.
 
 - Design rationale and rollout plan: [`docs/PLAN.md`](docs/PLAN.md)
 - based on **stable nixpkgs** (`nixos-26.11`)
-- status: scaffold — validate per [`docs/PLAN.md §6`](docs/PLAN.md#6-rollout-plan) before production use
+- status (2026-12-12): `nix flake check` green (incl. both wiring checks), 30
+  unit tests green — see [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation);
+  remaining live gates + per-host pre-roll checklist: [`docs/PRODUCTION.md`](docs/PRODUCTION.md)
 
 ## How it works
 
@@ -14,14 +16,35 @@ host (bare metal, /dev/kvm)
  ├─ fegies-ci-pool@<slot>.service   registers an ephemeral runner, boots a
  │                                  per-job VM (qcow2 overlay on a shared
  │                                  Nix-built image), tears down after one job
+ ├─ fegies-ci-prune.timer           deletes registered-but-never-jobed
+ │                                  runners via the API (ledger-driven)
+ ├─ fegies-ci-pool-reset.timer      self-heals failed slots (reset-failed)
  └─ fegies-ci-cache-server          persistent Actions cache for the fleet
 ```
 
 Each job VM registers itself as an **ephemeral** Forgejo runner
 (`ephemeral: true`, `forgejo-runner one-job`), receives *exactly one* job, and
-is deleted server-side afterwards. Secrets never enter the job except the
-ephemeral token (single-use) and Forgejo's own per-run token — see the
-[security model](docs/PLAN.md#4-security-model).
+is deleted server-side afterwards — the runner token is worthless after that.
+The accepted residual: the VM's fw_cfg seed (uuid, token, cache HMAC secret)
+is readable by the guest for its whole lifetime — jobs run as the same user
+as the in-VM runner — so a malicious *trusted* job could abuse the cache
+secret to forge cache requests for any repo until it is rotated. This is a
+host-owned risk; only org-owned workflows reach these runners, the fleet
+cache binds to host loopback, and the secret is rotated periodically — see the
+[security model](docs/PLAN.md#4-security-model) and
+[production checklist](docs/PRODUCTION.md).
+
+## Verification status
+
+```bash
+nix flake check                                          # wiring checks + image eval
+nix develop -c python3 -m unittest discover -s tests -v  # 30 contract tests vs. a mock Forgejo
+nix run .#e2e                                            # e2e harness (real qemu boot) — in flight
+```
+
+`tests/` mocks the Forgejo v15.0.12 Actions API and runs the real
+`lib/fegies-ci-{register,prune}.sh` against it. What is verified vs. what
+still gates production use: [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation).
 
 ## Using the flake
 
@@ -76,9 +99,15 @@ jobs:
 
 | Path | Purpose |
 | --- | --- |
-| `flake.nix` | flake outputs: `nixosModules.default`, `lib.mkRunnerImage`, `packages.<system>.ci-vm` |
-| `modules/pool.nix` | host-side: per-slot systemd template unit (register → boot VM → recycle) |
+| `flake.nix` | flake outputs: `nixosModules.default`, `lib.mkRunnerImage`, `packages.<system>.ci-vm` (+ `forgejo-runner`), dev shell, wiring `checks` |
+| `modules/pool.nix` | host-side: per-slot systemd template unit (register → boot VM → recycle; `slots` + `autostart` want-links, hardened unit, `RuntimeMaxSec` recycling) |
+| `modules/prune.nix` | host-side: `fegies-ci-prune.timer` — ledger-driven deletion of stale ephemeral runners |
 | `modules/vm-image.nix` | guest-side: per-job runner VM (fw_cfg seed → one-job → poweroff) |
-| `modules/cache-server.nix` | host-side: persistent `forgejo-runner cache-server` |
+| `modules/cache-server.nix` | host-side: persistent `forgejo-runner cache-server` (loopback bind) |
+| `lib/fegies-ci-register.sh` | env-parametrized: POST registration, write seed JSON + ledger line |
+| `lib/fegies-ci-boot.sh` | env-parametrized: fresh qcow2 overlay + qemu argv, `exec` qemu as the unit's PID 1 |
+| `lib/fegies-ci-prune.sh` | env-parametrized: ledger replay → `DELETE` stale runners (soft-fails on API errors) |
 | `lib/mk-runner-image.nix` | wraps the VM config into a qcow2 image via `make-disk-image.nix` |
+| `tests/` | mock Forgejo (v15.0.12 Actions API subset) + 30 unittest: REST + register/prune script contracts |
 | `docs/PLAN.md` | the full investigation & plan |
+| `docs/PRODUCTION.md` | per-host pre-roll checklist + on-call runbook |
