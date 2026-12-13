@@ -33,7 +33,9 @@
 #
 # Knobs (environment, every value defaultable):
 #   FEGIES_E2E_IMAGE            already-built ci-vm package dir containing
-#                               nixos.qcow2. Unset: built here from the repo
+#                               system.squashfs/kernel/initrd/kernel-params
+#                               (linkFarm, WORKSTREAM C — no nixos.qcow2
+#                               anymore). Unset: built here from the repo
 #                               flake (packages.x86_64-linux.ci-vm).
 #   FEGIES_E2E_RUNNER           forgejo-runner package dir (bin/forgejo-runner)
 #                               or the binary directly. Unset: built here
@@ -127,7 +129,6 @@ fi
 SANDBOX_EXPR="$WORKDIR/e2e-sandbox.nix"
 NIX_BUILD_LOG="$WORKDIR/nix-build.log"
 SANDBOX_RESULT=""
-SANDBOX_IMG=""
 SANDBOX_RUNNER=""
 
 # shellcheck disable=SC2329  # invoked via the EXIT/INT/TERM traps
@@ -196,8 +197,10 @@ else
   fi
   IMAGE_PATH="$(readlink -f "$WORKDIR/image")"
 fi
-[ -f "$IMAGE_PATH/nixos.qcow2" ] \
-  || die "image path $IMAGE_PATH has no nixos.qcow2 — set FEGIES_E2E_IMAGE to the ci-vm out-link"
+for artifact in system.squashfs kernel initrd kernel-params; do
+  [ -e "$IMAGE_PATH/$artifact" ] \
+    || die "image path $IMAGE_PATH misses the direct-kernel artifact $artifact — set FEGIES_E2E_IMAGE to the ci-vm out-link"
+done
 
 if [ -n "${FEGIES_E2E_RUNNER:-}" ]; then
   RUNNER_PATH="$(as_store_path "$FEGIES_E2E_RUNNER")"
@@ -273,13 +276,25 @@ run_direct() {
 # --------------------------------------------------------------------------- #
 
 run_sandbox() {
-  SANDBOX_IMG="$(as_store_path "$IMAGE_PATH")"
   SANDBOX_RUNNER="$(as_store_path "$RUNNER_PATH")"
+  # WORKSTREAM C: the image is a linkFarm whose entries are symlinks into
+  # OTHER derivations — a flat `nix store add` of the farm dir would carry
+  # dangling symlinks (the builder's sandbox only sees its own closure).
+  # Add the RESOLVED artifact paths instead (existing /nix/store paths are
+  # passed through verbatim), and rebuild a farm-shaped dir inside the
+  # builder for the shared helpers.
+  SANDBOX_SQUASHFS="$(as_store_path "$(readlink -f "$IMAGE_PATH/system.squashfs")")"
+  SANDBOX_KERNEL="$(as_store_path "$(readlink -f "$IMAGE_PATH/kernel")")"
+  SANDBOX_INITRD="$(as_store_path "$(readlink -f "$IMAGE_PATH/initrd")")"
+  SANDBOX_PARAMS="$(as_store_path "$(readlink -f "$IMAGE_PATH/kernel-params")")"
 
   # Knobs must reach the build: values arrive through `builtins.getEnv` at
   # eval time (hence --impure below).
-  export FEGIES_E2E_SBX_IMAGE="$SANDBOX_IMG"
   export FEGIES_E2E_SBX_RUNNER="$SANDBOX_RUNNER"
+  export FEGIES_E2E_SBX_SQUASHFS="$SANDBOX_SQUASHFS"
+  export FEGIES_E2E_SBX_KERNEL="$SANDBOX_KERNEL"
+  export FEGIES_E2E_SBX_INITRD="$SANDBOX_INITRD"
+  export FEGIES_E2E_SBX_PARAMS="$SANDBOX_PARAMS"
   export QEMU_OVERRIDE="${FEGIES_E2E_QEMU:-}"
   export FEGIES_E2E_TIMEOUT_BOOT FEGIES_E2E_TIMEOUT_POLL FEGIES_E2E_TIMEOUT_SHUTDOWN
   export FEGIES_E2E_CPUS FEGIES_E2E_MEMORY FEGIES_E2E_SLOT2
@@ -308,12 +323,16 @@ run_sandbox() {
       nativeBuildInputs = [
         pkgs.python3 pkgs.curl pkgs.jq pkgs.socat pkgs.qemu_kvm
         pkgs.coreutils pkgs.forgejo-runner
-        # offline fallback journal decode from the overlay snapshot
+        # offline fallback journal decode from the nix-upper snapshot
         pkgs.e2fsprogs pkgs.systemd
       ];
       # the copied sources (PATH attrs -> store-path env vars below)
       inherit srcTests srcLib;
-      image = /. + (builtins.getEnv "FEGIES_E2E_SBX_IMAGE");
+      # direct-kernel artifacts (WORKSTREAM C): resolved real store paths
+      squashfs = /. + (builtins.getEnv "FEGIES_E2E_SBX_SQUASHFS");
+      kernel = /. + (builtins.getEnv "FEGIES_E2E_SBX_KERNEL");
+      init = /. + (builtins.getEnv "FEGIES_E2E_SBX_INITRD");
+      params = /. + (builtins.getEnv "FEGIES_E2E_SBX_PARAMS");
       runner = /. + (builtins.getEnv "FEGIES_E2E_SBX_RUNNER");
       knobBoot = builtins.getEnv "FEGIES_E2E_TIMEOUT_BOOT";
       knobPoll = builtins.getEnv "FEGIES_E2E_TIMEOUT_POLL";
@@ -327,12 +346,18 @@ run_sandbox() {
       mkdir -p /build/t "\$out/artifacts"
       cp -r "\$srcTests" /build/tests
       cp -r "\$srcLib" /build/lib
+      # farm-shaped mirror of the four artifacts for the shared helpers
+      mkdir -p "\$PWD/farm"
+      ln -s "\$squashfs" "\$PWD/farm/system.squashfs"
+      ln -s "\$kernel" "\$PWD/farm/kernel"
+      ln -s "\$init" "\$PWD/farm/initrd"
+      ln -s "\$params" "\$PWD/farm/kernel-params"
       export OUT="\$out"
       export FEGIES_E2E_ARTIFACTS="\$out/artifacts"
       export E2E_TMP=/build/t
       export FEGIES_TESTS_DIR=/build/tests
       export FEGIES_LIB_DIR=/build/lib
-      export FEGIES_IMAGE="\$image"
+      export FEGIES_IMAGE="\$PWD/farm"
       # runner: package dir (bin/forgejo-runner wins) or direct binary
       export FEGIES_E2E_RUNNER="\$runner"
       if [ -n "\${qemuPath:-}" ]; then export QEMU_BIN="\$qemuPath"; fi

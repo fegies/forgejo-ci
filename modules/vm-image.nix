@@ -4,6 +4,70 @@
 # image; importing it on a real host is pointless. The VM performs exactly one
 # job (forgejo-runner one-job, ephemeral semantics) and powers off afterwards.
 #
+# WORKSTREAM C — direct-kernel boot on a squashfs store + per-job overlay:
+#
+# The VM does not have a bootable disk anymore. lib/fegies-ci-boot.sh boots
+#   -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
+#   -drive system.squashfs (read-only virtio disk, the store's lower layer)
+#   -drive nix-upper.qcow2 (ext4 upper of the root overlay, mkfs'd in initrd)
+#   -drive tmp.qcow2 / repo.qcow2 (per-job ext4 disks, mkfs'd in initrd)
+# The three per-job disks are ext4-formatted in the INITRD (see
+# boot.initrd.systemd.services.fegies-disks-init below) — they are
+# *guaranteed fresh artifacts* (the boot script creates the files fresh per
+# job), so formatting is idempotent via an existing-fs check only.
+#
+# ROOT LAYOUT (single overlayfs over the whole /nix tree):
+#
+#   fileSystems."/" = overlayfs
+#       lowerdir=/nix-ro   (the squashfs disk, mounted read-only, layout:
+#                           nix/store/... — the mission's "lowerdir=
+#                           /squashfs/nix-store", reshaped as one hop so the
+#                           overlay grammar stays simple)
+#       upperdir=/nix-rt/upper + workdir=/nix-rt/work on the nix-upper ext4
+#   → / is a writable overlay of the WHOLE /nix tree: the sqlite DB inside
+#   /nix/var/nix/db rides the same overlay (keeps Nix's hardlink/store-id
+#   assumptions intact; GC whiteouts land in the upper), /etc and /var
+#   (incl. the persisted journal in /var/log/journal) are created on the
+#   upper at activation time (stage-2's prepare-root re-runs the activation
+#   at every boot — this pin's systemd-initrd contract — so nothing was
+#   pre-baked into the squashfs).
+#
+#   Also on the per-job ext4 disks: /tmp (tmp disk, noatime) and the runner
+#   workspace (repo disk) at /workspace — the runner config's
+#   host.workdir_parent key (verified against the vendored forgejo-runner
+#   config example, `host:` section: "The parent directory of a job's
+#   working directory", NOT the `container:` option) below.
+#
+# KERNEL-FREE STAGE-2 TREE (contracts of the sqfs builder, see
+# lib/mk-runner-image.nix): this module neutralizes every NixOS mechanism
+# that would otherwise pull the kernel drv into the *real-root* store:
+#
+#   * no bootloader at all (direct -kernel/-initrd boot) — the diet toplevel
+#     the builder copies carries no grub/bootspec/kernel bits.
+#   * `boot.kernelModules = []`: the generated /etc/modules-load.d/nixos.conf
+#     is empty, so the vendored systemd-modules-load.service (it stays
+#     installed) runs systemd-modules-load with zero entries and exits 0 —
+#     a guaranteed no-op, the unit does NOT fail at boot. Nothing loads
+#     modules from the real root anymore, which is exactly what makes the
+#     squashfs's kernel-free exclusions sound. udev coldplug in the real
+#     root may still emit modprobes for unclaimed modalias; those fail
+#     harmlessly (no /lib/modules in the store — kmod answers "not found").
+#   * the ENTIRE appliance module set therefore lives in the INITRD:
+#     kvm/kvm-amd/kvm-intel (nested KVM: one mismatch/modprobe miss on the
+#     running arch is expected and tolerated by systemd-modules-load's
+#     SuccessExitStatus, as before), overlay + squashfs + ext4 (the root
+#     chain), virtio networking |storage|PCI, qemu_fw_cfg (CONFIG_FW_CFG_SYSFS=m
+#     in this pin — the seed is read from /sys/firmware/qemu_fw_cfg which is
+#     populated by the module pre-pivot, and modules loaded pre-pivot stay
+#     resident), and virtio_console (deviation from the mission's driver set:
+#     REQUIRED — nothing else binds the qemu guest-agent virtio-serial port
+#     once the real root cannot load modules anymore).
+#   * virtio_scsi is NOT in the list: this pin's kernel is CONFIG_VIRTIO_SCSI=n
+#     and no SCSI device is present (documented deviation).
+#   * `boot.initrd.includeDefaultModules = false` keeps the SATA/NVMe/SCSI
+#     default set out (drive bytes: everything the appliance touches is
+#     above).
+#
 # WORKSTREAM B. The runner unit owns the whole nix config for the job:
 #
 #   * `nix.daemon.enable = false` (supported by this pin,
@@ -15,6 +79,12 @@
 #     and post-build-hook runs *inside* the invoking nix process with the
 #     job's env — no daemon boundary to cross to learn OUT_PATHS or to watch
 #     GITHUB_EVENT_NAME.
+#   * CRITICAL: the pin's default `boot.nixStoreMountOpts` sets the store
+#     read-only in stage 2 (`mount --bind /nix/store` + `remount,ro`) — that
+#     is meant for the new unprivileged daemon, and single-user builds would
+#     fail to write the store. We clear `boot.nixStoreMountOpts = []` so the
+#     stage-2 remount dance is skipped entirely and the store stays the
+#     writable overlay upper that jobs build into.
 #   * At boot, the seed's OPTIONAL attic fields
 #     (nix_cache_url/token/name/public_key) turn into a full
 #     /run/fegies-ci/nix-conf/nix.conf (substituters, trust keys,
@@ -32,6 +102,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
@@ -40,6 +111,7 @@ let
     concatMapStrings
     concatStringsSep
     filterAttrs
+    mkForce
     mkIf
     mkOption
     mkPackageOption
@@ -52,6 +124,78 @@ let
 
   seed = "/sys/firmware/qemu_fw_cfg/by_name/${cfg.seedName}/raw";
 
+  # Disks are bound by /dev/disk/by-id/virtio-<serial> — every drive in
+  # lib/fegies-ci-boot.sh carries qemu serial= (stable regardless of the
+  # virtio enumeration order, incl. the RO lower-store disk).
+  storeDisk = "/dev/disk/by-id/virtio-fegies-store";
+  upperDisk = "/dev/disk/by-id/virtio-fegies-upper";
+  tmpDisk = "/dev/disk/by-id/virtio-fegies-tmp";
+  repoDisk = "/dev/disk/by-id/virtio-fegies-repo";
+  # systemd device unit names for the three ext4 disks (the squashfs lower
+  # needs no explicit wiring: its initrd mount unit gets the device
+  # dependencies from systemd's What=/dev/... resolution).
+  upperDiskUnit = "${utils.escapeSystemdPath upperDisk}.device";
+  tmpDiskUnit = "${utils.escapeSystemdPath tmpDisk}.device";
+  repoDiskUnit = "${utils.escapeSystemdPath repoDisk}.device";
+
+  # Initrd mount points for the squashfs lower tree and the ext4 upper.
+  sqfsMount = "/nix-ro"; # contains nix/store/... (the squashfs root)
+  upperMount = "/nix-rt"; # overlay upperdir + workdir live here
+
+  # Format all three per-job ext4 disks idempotently in the initrd, before
+  # any mount uses them. The disks are guaranteed fresh artifacts, so this
+  # normally runs exactly once per boot; the blkid guard keeps re-runs (or
+  # accidentally reused disks) from blanking data. mkfs.ext4/blkid resolve
+  # from the initrd's /bin (see boot.initrd.systemd.extraBin below —
+  # makeInitrdNG copies binaries there with their ELF dependencies).
+  disksInitScript = ''
+    set -euo pipefail
+    export PATH="/bin:/sbin"
+    format_once() {
+      local dev="$1" label="$2"
+      if [ ! -e "$dev" ]; then
+        echo "fegies-ci-disks-init: missing block device $dev" >&2
+        exit 1
+      fi
+      if ! blkid -o value -s TYPE "$dev" 2>/dev/null | grep -qx "ext4"; then
+        mkfs.ext4 -q -L "$label" -F "$dev"
+      else
+        echo "fegies-ci-disks-init: $dev already ext4 — keeping contents"
+      fi
+    }
+    format_once ${upperDisk} fegies-upper
+    format_once ${tmpDisk} fegies-tmp
+    format_once ${repoDisk} fegies-repo
+  '';
+
+  # The pin's network-online.target does not block on dhcpcd (the unit is
+  # only *wanted* by it, `before` is ordering-only) — in the direct-kernel
+  # flow the runner started before the slirp lease existed and one-job's
+  # Declare failed with "network is unreachable". Wait for a default route
+  # explicitly before declaring.
+  waitForRoute = pkgs.writeShellScript "fegies-ci-wait-net" ''
+    set -euo pipefail
+    export PATH="${lib.makeBinPath [ pkgs.iproute2 pkgs.coreutils pkgs.util-linux pkgs.systemd pkgs.kmod ]}"
+    for _ in $(seq 1 120); do
+      # no grep on this PATH (the runner unit's PATH is a different set) —
+      # test with -n directly.
+      if [ -n "$(ip -4 route show default 2>/dev/null || true)" ]; then
+        exit 0
+      fi
+      sleep 0.5
+    done
+    {
+      echo "fegies-ci: no default route after 60s (slirp DHCP never came up)"
+      echo "── links:"; ip -o link show
+      echo "── addrs:"; ip -o addr show
+      echo "── routes:"; ip -o route show
+      echo "── lsmod (net/virtio/fw):"; lsmod 2>/dev/null | /run/current-system/sw/bin/grep -E "virtio|fw_cfg|net" || true
+      echo "── dhcpcd journal:"; journalctl -u dhcpcd --no-pager -n 40 2>&1 || true
+      echo "── dmesg tail:"; dmesg | tail -n 20 2>/dev/null || journalctl -k -n 20 --no-pager 2>&1 || true
+    } >&2
+    exit 1
+  '';
+
   # Static runner config; the runtime values (fetch URL) come from the fw_cfg
   # seed and are substituted at boot. Everything sensitive lives under /run
   # (tmpfs, mode 0600).
@@ -61,6 +205,13 @@ let
 ${concatMapStrings (label: "        - ${label}\n") cfg.labels}
       timeout: ${cfg.timeout}
       fetch_interval: ${cfg.fetchInterval}
+    host:
+      # WORKSTREAM C: the runner workspace rides the per-job repo disk
+      # (mounted at /workspace, see fileSystems below). Verified against the
+      # vendored forgejo-runner config example (`host:` section): "The
+      # parent directory of a job's working directory." Default absent →
+      # $HOME/.cache/act/.
+      workdir_parent: /workspace
     server:
       connections:
         forgejo:
@@ -161,26 +312,182 @@ in
   };
 
   config = mkIf cfg.enable {
-    boot = {
-      growPartition = true;
-      loader.grub = {
-        enable = true;
-        device = lib.mkDefault "/dev/vda";
-      };
-      # Boot unattended on serial console; the pool runs qemu -nographic.
-      loader.timeout = lib.mkDefault 0;
-      kernelParams = [ "console=ttyS0" ];
-      # NixOS VM tests inside the job need nested KVM; load both host-arch
-      # candidates (the one not matching simply fails to modprobe).
-      kernelModules = [
-        "kvm-amd"
-        "kvm-intel"
-      ];
-    };
+    # ── direct-kernel boot (WORKSTREAM C) ─────────────────────────────────
+    # No bootloader: lib/fegies-ci-boot.sh boots -kernel/-initrd directly
+    # (see modules/pool.nix + lib/mk-runner-image.nix for the layout).
+    boot.loader.grub.enable = false;
+    # Nothing is partitioned; growPartition is moot without a root disk.
+    boot.growPartition = false;
+    boot.loader.timeout = lib.mkDefault 0;
+
+    # Boot unattended on serial console; the pool runs qemu -nographic and
+    # passes the whole cmdline via FEGIES_KERNEL_PARAMS (-append).
+    boot.kernelParams = [ "console=ttyS0" ];
+
+    # WORKSTREAM C: keep the store WRITABLE. The default
+    # `boot.nixStoreMountOpts = [ "x-initrd.mount" "ro" "nodev" "nosuid" ]`
+    # bind-remounts /nix/store read-only in stage 2 ("systemd-store read-only
+    # for the new daemon") — fatal for the single-user builds the runner
+    # unit performs (`nix.daemon.enable = false` below means jobs are the
+    # ones writing the store). With an empty list the stage-2 remount dance
+    # in stage-2-init.sh is skipped entirely (see `missing_opts` there).
+    boot.nixStoreMountOpts = [ ];
+
+    # The whole appliance module set is baked into the INITRD (see the
+    # header: kernel/modules must stay out of the store tree). Module
+    # loading from the real root is neutralized: kernelModules = [] ⇒ the
+    # generated /etc/modules-load.d/nixos.conf is empty and the vendored
+    # systemd-modules-load.service exits 0 doing nothing (SuccessExitStatus
+    # 0 1 also swallows expected modprobe misses, e.g. the kvm variant not
+    # matching the guest CPU).
+    boot.kernelModules = [ ];
+    boot.initrd.includeDefaultModules = false;
+    boot.initrd.kernelModules = [
+      "kvm"
+      "kvm-amd"
+      "kvm-intel"
+      "overlay"
+      "squashfs"
+      "ext4"
+      "virtio_pci"
+      "virtio_blk"
+      "virtio_net"
+      # CONFIG_PACKET=m in this pin: dhcpcd's DHCP socket needs the AF_PACKET
+      # family, and with module loading from the real root neutralized (see
+      # kernelModules: []) only a pre-pivot load keeps it available for the
+      # userspace DHCP client.
+      "af_packet"
+      # CONFIG_ACPI_BUTTON=m + CONFIG_INPUT_EVDEV=m: the host's graceful
+      # ACPI powerdown (qemu monitor system_powerdown) reaches logind via
+      # the ACPI power button — the button driver registers the input
+      # device, but the /dev/input/eventX node logind reads only appears
+      # when `evdev` binds it. With /lib/modules absent from the store,
+      # udev coldplug in the real root can't load either, so bake both
+      # pre-pivot (resident after pivot).
+      "button"
+      "evdev"
+      "qemu_fw_cfg"
+      "virtio_console" # guest-agent virtio-serial needs it pre-pivot
+    ];
 
     fileSystems."/" = {
-      device = "/dev/disk/by-label/nixos";
+      neededForBoot = true;
+      fsType = "overlay";
+      device = "overlay";
+      options = [
+        # mount-order edges for the generator: the lower/upper have to be
+        # mounted (and the disks mkfs'd) first; systemd's fstab generator
+        # honors the x-* options and resolves them against the initrd
+        # fstab units below.
+        "x-systemd.requires-mounts-for=${sqfsMount}" # squashfs lower
+        "x-systemd.requires-mounts-for=${upperMount}" # ext4 upper+work
+      ];
+      overlay = {
+        # useStage1BaseDirectories = false: paths resolve INSIDE the initrd
+        # (the disks are mounted there pre-pivot, `x-initrd.mount` only) —
+        # they must NOT get the default /sysroot prefix.
+        useStage1BaseDirectories = false;
+        lowerdir = [ sqfsMount ];
+        upperdir = "${upperMount}/upper";
+        workdir = "${upperMount}/work";
+      };
+    };
+
+    # The RO lower (squashfs) and the overlay upper disk are INITRD-only.
+    # They are mounted by static initrd mount units (boot.initrd.systemd.
+    # mounts) — deliberately NOT via the initrd fstab: the generator-side
+    # PATH handling for x-initrd.mount entries is implicit in systemd, and
+    # explicit units give us exact ordering (before the overlay sysroot.)
+    # mount they feed) and keep the real-root systemd from re-mounting them.
+    boot.initrd.systemd.mounts = [
+      {
+        what = storeDisk;
+        where = sqfsMount;
+        type = "squashfs";
+        options = "ro";
+        unitConfig.DefaultDependencies = false;
+        before = [ "initrd-fs.target" ];
+        requiredBy = [ "initrd-fs.target" ];
+      }
+      {
+        what = upperDisk;
+        where = upperMount;
+        type = "ext4";
+        options = "noatime";
+        unitConfig.DefaultDependencies = false;
+        after = [ "fegies-disks-init.service" ];
+        requires = [ "fegies-disks-init.service" ];
+        before = [ "initrd-fs.target" ];
+        requiredBy = [ "initrd-fs.target" ];
+      }
+    ];
+
+    # Per-job state disks (mkfs'd in the initrd, see fegies-disks-init).
+    fileSystems."/tmp" = {
+      device = tmpDisk;
       fsType = "ext4";
+      options = [ "noatime" ];
+    };
+    fileSystems."/workspace" = {
+      device = repoDisk;
+      fsType = "ext4";
+      options = [ "noatime" ];
+    };
+
+    # ext4 is needed in the initrd (mkfs + upper mount) and the overlay and
+    # squashfs modules for the root chain. stage-1 derives the neededForBoot
+    # overlay entry automatically; state the full set explicitly here so
+    # tasks/filesystems/{ext,squashfs,overlayfs}.nix wire their kernel
+    # modules + e2fsprogs into the initrd.
+    boot.initrd.supportedFilesystems = [
+      "ext4"
+      "squashfs"
+      "overlay"
+    ];
+
+    # blkid for the disks-init fs check. mkfs.ext4 and mkdir need no
+    # explicit wiring: ext4 ∈ supportedFilesystems pulls e2fsprogs into
+    # initrdBin, coreutils is there by default (initrd.nix), and
+    # makeInitrdNG copies binaries with their ELF dependencies.
+    boot.initrd.systemd.extraBin = {
+      blkid = "${pkgs.util-linux}/bin/blkid";
+    };
+    # The disks-init unit and the overlay pre-mount helpers are shell
+    # scripts (writeShellScript): their interpreter must ride in the rd.
+    boot.initrd.systemd.shell.enable = true;
+
+    # initrd: mirror the stage-2 systemd-modules-load success semantics
+    # (kernel.nix applies SuccessExitStatus 0 1 there): loading
+    # kvm/kvm-amd/kvm-intel can fail for one of the pair on a given guest
+    # CPU — that is expected and must not fail the unit in the initrd.
+    boot.initrd.systemd.services."systemd-modules-load" = {
+      serviceConfig.SuccessExitStatus = "0 1";
+    };
+
+    # Format the three per-job disks in the initrd before any mount uses
+    # them. Ordering: after udev's sysinit, before the ext4 upper mount
+    # (the overlay chain hangs off it). Fresh artifacts ⇒ normally a
+    # one-shot; idempotent via the blkid guard.
+    boot.initrd.systemd.services.fegies-disks-init = {
+      description = "Format the per-job VM disks (upper/tmp/repo ext4) if fresh";
+      before = [ "initrd-fs.target" "shutdown.target" ];
+      conflicts = [ "shutdown.target" ];
+      after = [ "sysinit.target" upperDiskUnit tmpDiskUnit repoDiskUnit ];
+      # pull in the device units so the service genuinely waits for the
+      # disks to appear (blind sysinit ordering raced the udev settle and
+      # the format_once dev check failed → emergency shell in the initrd).
+      wants = [ upperDiskUnit tmpDiskUnit repoDiskUnit ];
+      requiredBy = [ "initrd-fs.target" ];
+      wantedBy = [ "sysinit.target" ];
+      unitConfig.DefaultDependencies = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      # The `script` option (not a raw ExecStart path): NixOS derives the
+      # jobScripts store copy for the initrd automatically and rewrites
+      # ExecStart to it.
+      script = disksInitScript;
     };
 
     # VM images from this module start at this baseline.
@@ -188,6 +495,13 @@ in
 
     # Graceful shutdown from the host via qemu-guest-agent.
     services.qemuGuest.enable = true;
+
+    # Persist the journal to the overlay's upper disk (nix-upper): with the
+    # WORKSTREAM C layout / is an overlay whose upperdir is the fresh ext4
+    # upper, so /var/log/journal does NOT pre-exist and journald's default
+    # Storage=auto would stay volatile for the whole boot. Persisting is
+    # what the e2e harness's offline journal decode reads back.
+    services.journald.settings.Journal.Storage = "persistent";
 
     # Jobs build with the project's flakes; dependencies come from the
     # read-only public binary cache (no credentials involved).
@@ -230,6 +544,15 @@ in
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
 
+      # The pin's network-online.target does not block on the DHCP lease
+      # (dhcpcd is only *wanted by* it, `before` is ordering-only): in the
+      # direct-kernel flow the runner started before the slirp lease
+      # existed and one-job's Declare failed with "network is
+      # unreachable". Wait for a default route before declaring (a failing
+      # Pre fails the unit → its ExecStopPost powers the slot off, exactly
+      # like every other fail-fast path).
+      serviceConfig.ExecStartPre = toString waitForRoute;
+
       # The unit (and thereby every job process, host backend included) runs
       # with the boot-rendered nix.conf — substituters, trust keys and the
       # post-build push hook ours, nobody else's.
@@ -248,6 +571,12 @@ in
 
       serviceConfig = {
         Type = "oneshot";
+        # Headless appliance: this one unit's output is the operator's boot
+        # diagnostic — mirror it onto the (serial) console in addition to
+        # the journal, or a fail-fast unit (bad seed etc.) dies invisibly
+        # below the console rate limiter.
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
         ExecStart = pkgs.writeShellScript "fegies-ci-runner" ''
           set -euo pipefail
 

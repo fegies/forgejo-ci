@@ -94,11 +94,15 @@ let
     FEGIES_LEDGER_FILE="$statedir/registered-runners"
     "${registerScript}"
 
-    # 2. Boot the VM with the seed on a fresh qcow2 overlay. The boot script
-    #    execs qemu, so qemu ends up as PID 1 of this unit.
+    # 2. Boot the VM via direct kernel loading (system.squashfs lower +
+    #    per-job ext4 disks; sizes are pool options, files live per-slot in
+    #    the state dir like the old overlay naming). The boot script execs
+    #    qemu, so qemu ends up as PID 1 of this unit.
     export FEGIES_SLOT
     FEGIES_SEED="$FEGIES_SEED_OUT"
-    FEGIES_OVERLAY="$statedir/overlay-$instance.qcow2"
+    FEGIES_NIX_UPPER="$statedir/upper-$instance.qcow2"
+    FEGIES_TMP_DISK="$statedir/tmp-$instance.qcow2"
+    FEGIES_REPO_DISK="$statedir/repo-$instance.qcow2"
     FEGIES_QEMU_GA_SOCKET="$workdir/ga-$instance.sock"
     FEGIES_MONITOR_SOCKET="$workdir/monitor-$instance.sock"
     FEGIES_VM_NAME="fegies-ci-$instance"
@@ -173,9 +177,33 @@ in
     image = mkOption {
       type = types.package;
       description = ''
-        Runner VM image, e.g. `fegies-ci.lib.mkRunnerImage { }`. Must contain a
-        `nixos.qcow2` file (see lib/mk-runner-image.nix).
+        Runner VM image, e.g. `fegies-ci.lib.mkRunnerImage { }` (a
+        linkFarm-style derivation of the direct-kernel boot artifacts: see
+        lib/mk-runner-image.nix). The slot unit plumbers
+        `FEGIES_SQUASHFS`/`FEGIES_KERNEL`/`FEGIES_INITRD`/
+        `FEGIES_KERNEL_PARAMS` from its `system.squashfs` / `kernel` /
+        `initrd` / `kernel-params` entries.
       '';
+    };
+
+    nixUpperDiskSize = mkOption {
+      type = types.str;
+      default = "40G";
+      description = ''
+        Logical (qcow2, sparse) size of the per-job NIX-UPPER disk — the
+        ext4 hosting the root overlay's upperdir/workdir (and with it
+        /var/log/journal + the store GC whiteouts).
+      '';
+    };
+    tmpDiskSize = mkOption {
+      type = types.str;
+      default = "16G";
+      description = "Logical size of the per-job /tmp disk (sparse).";
+    };
+    repoDiskSize = mkOption {
+      type = types.str;
+      default = "8G";
+      description = "Logical size of the per-job runner workspace disk (sparse).";
     };
 
     forgejo = {
@@ -249,11 +277,6 @@ in
       default = 2048;
       description = "RAM per VM, in MiB.";
     };
-    diskSize = mkOption {
-      type = types.str;
-      default = "32G";
-      description = "Logical size of the per-job overlay disk (sparse, discarded after the job).";
-    };
 
     qemuPackage = mkOption {
       type = types.package;
@@ -283,15 +306,22 @@ in
       # Option values are wired as env (the lib/*.sh scripts read exactly
       # these names); the wrapper only adds per-repo/per-slot paths on top.
       # FEGIES_WORKDIR / FEGIES_STATEDIR mirror the RuntimeDirectory /
-      # StateDirectory below.
+      # StateDirectory below. WORKSTREAM C: the four direct-kernel image
+      # artifacts come from the linkFarm-style image derivation
+      # (lib/mk-runner-image.nix).
       environment = {
         FEGIES_FORGEJO_URL = cfg.forgejo.url;
         FEGIES_ORG = cfg.forgejo.org;
-        FEGIES_IMAGE = "${cfg.image}";
+        FEGIES_SQUASHFS = "${cfg.image}/system.squashfs";
+        FEGIES_KERNEL = "${cfg.image}/kernel";
+        FEGIES_INITRD = "${cfg.image}/initrd";
+        FEGIES_KERNEL_PARAMS = "${cfg.image}/kernel-params";
         FEGIES_QEMU = "${lib.getExe' cfg.qemuPackage "qemu-system-x86_64"}";
         FEGIES_QEMU_IMG = "${lib.getExe' cfg.qemuPackage "qemu-img"}";
         FEGIES_CACHE_URL = cfg.cacheServerUrl;
-        FEGIES_DISK_SIZE = cfg.diskSize;
+        FEGIES_NIX_UPPER_DISK_SIZE = cfg.nixUpperDiskSize;
+        FEGIES_TMP_DISK_SIZE = cfg.tmpDiskSize;
+        FEGIES_REPO_DISK_SIZE = cfg.repoDiskSize;
         FEGIES_CPUS = toString cfg.cpus;
         FEGIES_MEMORY = toString cfg.memory;
         FEGIES_CPU = cfg.cpu;

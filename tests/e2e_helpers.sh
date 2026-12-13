@@ -5,10 +5,13 @@
 #
 #   tests/mock_forgejo.py        stdlib mock of the Forgejo v15 Actions API
 #   lib/fegies-ci-register.sh    POST /orgs/{org}/actions/runners -> seed JSON
-#   lib/fegies-ci-boot.sh        fresh qcow2 overlay -> exec qemu-system-x86_64
-#                                (-nographic serial, fw_cfg seed, monitor and
+#   lib/fegies-ci-boot.sh        per-job disks + exec qemu-system-x86_64
+#                                (-kernel/-initrd/-append direct boot,
+#                                -nographic serial, fw_cfg seed, monitor and
 #                                guest-agent chardev sockets)
-#   FEGIES_IMAGE                 the built NixOS runner image
+#   FEGIES_IMAGE                 the built NixOS runner image (direct-kernel
+#                                linkFarm: system.squashfs/kernel/initrd/
+#                                kernel-params — the guest has NO boot disk)
 #   forgejo-runner               the package nixos-26.11 ships: cache-server
 #                                runs host-side, its one-job config is
 #                                rendered inside the VM from the fw_cfg seed
@@ -103,7 +106,7 @@ FEGIES_E2E_CPUS="${FEGIES_E2E_CPUS:-2}"
 FEGIES_E2E_MEMORY="${FEGIES_E2E_MEMORY:-1536}"
 FEGIES_E2E_ARTIFACTS="${FEGIES_E2E_ARTIFACTS:?FEGIES_E2E_ARTIFACTS must point at the artifacts dir}"
 E2E_TMP="${E2E_TMP:?E2E_TMP must point at a writable scratch dir (inside the sandbox when applicable)}"
-FEGIES_IMAGE="${FEGIES_IMAGE:?FEGIES_IMAGE must be the ci-vm package dir (containing nixos.qcow2)}"
+FEGIES_IMAGE="${FEGIES_IMAGE:?FEGIES_IMAGE must be the ci-vm package dir (system.squashfs/kernel/initrd/kernel-params)}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 QEMU_IMG_BIN="${QEMU_IMG_BIN:-qemu-img}"
 
@@ -345,13 +348,19 @@ cycle_boot() {  # cycle_boot <slot> <serial-log-path> ; sets E2E_QEMU_PID
   {
     echo "boot script: $BOOT_SH"
     echo "seed (guest view): $E2E_TMP/seed-$slot.vm.json"
-    echo "overlay: $E2E_TMP/overlay-$slot.qcow2"
+    echo "store squashfs: $FEGIES_IMAGE/system.squashfs"
+    echo "per-job disks: $E2E_TMP/upper-$slot.qcow2 $E2E_TMP/tmp-$slot.qcow2 $E2E_TMP/repo-$slot.qcow2"
     echo "qemu: $(command -v "$QEMU_BIN")"
     echo "cpus=$FEGIES_E2E_CPUS memory=$FEGIES_E2E_MEMORY"
   } > "$FEGIES_E2E_ARTIFACTS/qemu-$slot.invocation"
-  env FEGIES_IMAGE="$FEGIES_IMAGE" \
+  env FEGIES_SQUASHFS="$FEGIES_IMAGE/system.squashfs" \
+      FEGIES_KERNEL="$FEGIES_IMAGE/kernel" \
+      FEGIES_INITRD="$FEGIES_IMAGE/initrd" \
+      FEGIES_KERNEL_PARAMS="$FEGIES_IMAGE/kernel-params" \
       FEGIES_SEED="$E2E_TMP/seed-$slot.vm.json" \
-      FEGIES_OVERLAY="$E2E_TMP/overlay-$slot.qcow2" \
+      FEGIES_NIX_UPPER="$E2E_TMP/upper-$slot.qcow2" \
+      FEGIES_TMP_DISK="$E2E_TMP/tmp-$slot.qcow2" \
+      FEGIES_REPO_DISK="$E2E_TMP/repo-$slot.qcow2" \
       FEGIES_QEMU="$QEMU_BIN" FEGIES_QEMU_IMG="$QEMU_IMG_BIN" \
       FEGIES_QEMU_GA_SOCKET="$E2E_TMP/ga-$slot.sock" \
       FEGIES_MONITOR_SOCKET="$E2E_TMP/mon-$slot.sock" \
@@ -439,7 +448,10 @@ e2e_main() {
   if ! (exec 9</dev/kvm) 2>/dev/null; then
     e2e_fail "/dev/kvm exists but cannot be opened by this process (device cgroup or permission issue)"
   fi
-  [ -f "$FEGIES_IMAGE/nixos.qcow2" ] || e2e_fail "FEGIES_IMAGE=$FEGIES_IMAGE contains no nixos.qcow2"
+  for artifact in system.squashfs kernel initrd kernel-params; do
+    [ -e "$FEGIES_IMAGE/$artifact" ] \
+      || e2e_fail "FEGIES_IMAGE=$FEGIES_IMAGE misses the direct-kernel artifact $artifact"
+  done
   RUNNER_BIN="$(resolve_runner_bin)" || e2e_fail "no forgejo-runner binary: set FEGIES_E2E_RUNNER or put one on PATH"
   say "  image: $FEGIES_IMAGE"
   say "  runner binary: $RUNNER_BIN"
@@ -613,7 +625,7 @@ EOF
 
   # The unit logs to the guest journal, not the console. Preferred source:
   # the qemu guest agent channel (live, no teardown needed). Fallback: the
-  # overlay snapshot decoded offline in phase 6 — set in motion only if the
+  # nix-upper snapshot decoded offline in phase 6 — set in motion only if the
   # live channel is silent (agent starts late / channel blocked); never a
   # hard failure on its own (the runner's real activity is proven by the
   # poll markers above).
@@ -627,7 +639,7 @@ EOF
   else
     E2E_JOURNAL_OFFLINE=yes
     say "  qemu-ga journal read failed after $((SECONDS - tc))s ($(head -c 200 "$FEGIES_E2E_ARTIFACTS/ga-journal.err")); \
-switching to offline overlay decode after shutdown"
+switching to offline nix-upper decode after shutdown"
   fi
   assert_runner_journal_clean() {  # strings negativity on the fetched journal
     if grep -qiE "cannot init cache proxy|unsupported secret URL|one-job is only supported" \
@@ -675,28 +687,33 @@ switching to offline overlay decode after shutdown"
 
   # systemd-side traces (unit stop + shutdown target) reach the guest
   # journal deterministically but can stay below the console rate limiter;
-  # the console is the fast path, the overlay journal the authority.
+  # the console is the fast path, the NIX-UPPER journal the authority: with
+  # the WORKSTREAM C layout / is an overlay whose upperdir lives on the
+  # nix-upper ext4 disk — /var/log/journal sits in its upper tree.
   console_traces="$(grep -hciE "Reached target Shutdown|Reached target Power-Off|Powering off|Stopping Session" "$serial" 2>/dev/null || true)"
   console_traces="${console_traces:-0}"
   console_stopped="$(grep -hc "Stopped Fegies CI ephemeral Forgejo runner" "$serial" 2>/dev/null || true)"
   console_stopped="${console_stopped:-0}"
   if [ "$console_stopped" -lt 1 ] || [ "$console_traces" -lt 1 ]; then
-    if [ -f "$E2E_TMP/overlay-1.qcow2" ] \
+    if [ -f "$E2E_TMP/upper-1.qcow2" ] \
        && command -v qemu-img >/dev/null 2>&1 && command -v debugfs >/dev/null 2>&1 \
-       && command -v journalctl >/dev/null 2>&1 && command -v dd >/dev/null 2>&1; then
+       && command -v journalctl >/dev/null 2>&1; then
       tc=$SECONDS
-      say "  console missed shutdown traces; decoding the guest journal from the overlay"
-      if ! qemu-img convert -O raw -f qcow2 "$E2E_TMP/overlay-1.qcow2" "$E2E_TMP/ovl.raw"; then
+      say "  console missed shutdown traces; decoding the guest journal from the nix-upper disk"
+      # The upper disk is a RAW ext4 filesystem (mkfs'd in the guest initrd,
+      # no partition table) — qemu-img convert to raw and debugfs it
+      # directly, no partition slice needed anymore.
+      if ! qemu-img convert -O raw -f qcow2 "$E2E_TMP/upper-1.qcow2" "$E2E_TMP/upper.raw"; then
         say "  WARN: qemu-img convert failed"
-      elif ! dd if="$E2E_TMP/ovl.raw" of="$E2E_TMP/fs.img" bs=1M skip=1 \
-              count=$((8 * 1024)) status=none; then
-        say "  WARN: dd partition slice failed"
       else
         rm -rf "$E2E_TMP/jd"
         mkdir -p "$E2E_TMP/jd"
-        debugfs -R "rdump /var/log/journal $E2E_TMP/jd" "$E2E_TMP/fs.img" \
+        # The overlay's upperdir is the `upper/` SUBDIR on the nix-upper
+        # disk (workdir sits beside it) — the persisted journal lives at
+        # /upper/var/log/journal, not /var/log/journal.
+        debugfs -R "rdump /upper/var/log/journal $E2E_TMP/jd" "$E2E_TMP/upper.raw" \
           > "$FEGIES_E2E_ARTIFACTS/debugfs.log" 2>&1 || say "  WARN: debugfs rc=$? (artifact: debugfs.log)"
-        say "  overlay snapshot kept: $(cp --sparse=always "$E2E_TMP/overlay-1.qcow2" "$FEGIES_E2E_ARTIFACTS/overlay-1.qcow2" 2>/dev/null && echo yes || echo no); extracted: $(find "$E2E_TMP/jd" -type f 2>/dev/null | head -5 | tr '\n' ' ')"
+        say "  nix-upper snapshot kept: $(cp --sparse=always "$E2E_TMP/upper-1.qcow2" "$FEGIES_E2E_ARTIFACTS/upper-1.qcow2" 2>/dev/null && echo yes || echo no); extracted: $(find "$E2E_TMP/jd" -type f 2>/dev/null | head -5 | tr '\n' ' ')"
         nfiles=0
         # rdump mirrors by SOURCE basename: /var/log/journal -> <tmp>/journal/
         while IFS= read -r -d '' mid; do
@@ -708,7 +725,7 @@ switching to offline overlay decode after shutdown"
             > "$FEGIES_E2E_ARTIFACTS/guest-system.txt" 2>/dev/null || true
         done < <(find "$E2E_TMP/jd" -mindepth 2 -maxdepth 2 -type d -print0 2>/dev/null)
         if [ "$nfiles" = 0 ]; then
-          say "  WARN: no journal directory found in the overlay (persisted journald absent?)"
+          say "  WARN: no journal directory found in the nix-upper upper tree (persisted journald absent?)"
           find "$E2E_TMP/jd" -maxdepth 4 2>/dev/null | head -10 >> "$FEGIES_E2E_ARTIFACTS/debugfs.log" || true
         fi
         say "  offline decode done in $((SECONDS - tc))s (runner journal: $(wc -l < "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" 2>/dev/null) lines)"
@@ -717,7 +734,7 @@ switching to offline overlay decode after shutdown"
           > "$E2E_TMP/merged-evidence.txt" 2>/dev/null || true
         serial="$E2E_TMP/merged-evidence.txt"
       fi
-      rm -f "$E2E_TMP/ovl.raw" "$E2E_TMP/fs.img"
+      rm -f "$E2E_TMP/upper.raw"
     else
       say "  WARN: offline journal decode unavailable; console-only shutdown assertions"
     fi

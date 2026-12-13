@@ -10,10 +10,37 @@
       lib = nixpkgs.lib;
       pkgs = nixpkgs.legacyPackages.${system};
 
-      # Build a per-job runner VM image (qcow2). Takes fegies.ci.runnerVm
-      # overrides as `runnerVm`, plus extra NixOS modules if needed.
+      # Build the direct-kernel boot artifacts for the per-job runner VM
+      # (WORKSTREAM C). Takes fegies.ci.runnerVm overrides as `runnerVm`,
+      # plus extra NixOS modules if needed. The flat attrset (see
+      # lib/mk-runner-image.nix for the full contract) is turned into the
+      # `ci-vm` linkFarm below (flake outputs must stay derivations).
       mkRunnerImage =
         args: (import ./lib/mk-runner-image.nix) ({ nixpkgs = nixpkgs; } // args);
+
+      # The four artifacts of the direct-kernel image, in a single
+      # linkFarm-style derivation (so `fegies.ci.pool.image` stays a plain
+      # package; pool.nix plumbers FEGIES_SQUASHFS/FEGIES_KERNEL/
+      # FEGIES_INITRD/FEGIES_KERNEL_PARAMS from these four names).
+      bootArtifacts = mkRunnerImage { };
+      ciVmFarm = pkgs.linkFarm "fegies-ci-vm" [
+        {
+          name = "system.squashfs";
+          path = bootArtifacts.storeSquashfs;
+        }
+        {
+          name = "kernel";
+          path = bootArtifacts.kernel;
+        }
+        {
+          name = "initrd";
+          path = bootArtifacts.initrd;
+        }
+        {
+          name = "kernel-params";
+          path = bootArtifacts.kernelParams;
+        }
+      ];
 
       # Host configuration with every module enabled, used only to keep the
       # host-side systemd wiring and option plumbing honest in CI: all NixOS
@@ -68,9 +95,10 @@
       lib.mkRunnerImage = mkRunnerImage;
 
       packages.${system} = {
-        # Convenience default image; usually you reference this from
-        # fegies.ci.pool.image or build your own with lib.mkRunnerImage.
-        ci-vm = mkRunnerImage { };
+        # Direct-kernel runner image artifacts (linkFarm): system.squashfs,
+        # kernel, initrd, kernel-params — consumed by fegies.ci.pool.image
+        # and by lib/fegies-ci-boot.sh (see lib/mk-runner-image.nix).
+        ci-vm = ciVmFarm;
         # Exposed for the test harness (harness runs cache-server host-side).
         forgejo-runner = pkgs.forgejo-runner;
       };
@@ -124,6 +152,143 @@
           test "$unitCount" -gt 40
           touch $out
         '';
+
+        # ── WORKSTREAM C: direct-kernel boot wiring ─────────────────────────
+        #
+        # 1. the ci-vm linkFarm contains EXACTLY the four artifacts and
+        #    nixos.qcow2 is GONE;
+        # 2. the kernel cmdline file carries console=ttyS0 (and this pin's
+        #    required init=<toplevel>/prepare-root);
+        # 3. the pool slot unit plumbers the four artifacts as env;
+        # 4. the boot script's qemu argv: -kernel/-initrd/-append present,
+        #    the squashfs drive read-only, exactly three discard=unmap
+        #    per-job drives, no -drive …nixos.qcow2 and no bootloader
+        #    mention anywhere;
+        # 5. system.squashfs is a zstd squashfs (unsquashfs -s header probe).
+        direct-kernel-wiring = pkgs.runCommand "fegies-ci-direct-kernel-wiring-check" {
+          nativeBuildInputs = with pkgs; [ gnugrep coreutils squashfsTools ];
+          image = self.packages.${system}.ci-vm;
+          bootScript = ./lib/fegies-ci-boot.sh;
+          envSquash = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_SQUASHFS or "";
+          envKernel = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_KERNEL or "";
+          envInitrd = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_INITRD or "";
+          envParams = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_KERNEL_PARAMS or "";
+        } ''
+          set -euo pipefail
+
+          # 1. exactly the four artifacts, no root disk of yesteryear
+          listing="$(cd "$image" && ls -1 | sort | tr '\n' ' ')"
+          echo "ci-vm farm contents: $listing"
+          case "$listing" in
+            "initrd kernel kernel-params system.squashfs ") ;;
+            *) echo "FAIL: ci-vm must contain exactly initrd/kernel/kernel-params/system.squashfs" >&2; exit 1 ;;
+          esac
+          [ ! -e "$image/nixos.qcow2" ] \
+            || { echo "FAIL: nixos.qcow2 must be gone (direct-kernel boot)" >&2; exit 1; }
+
+          # 2. cmdline: console + init= (systemd-initrd hands over via
+          #    <closure>/prepare-root inside the real root in this pin; see
+          #    lib/mk-runner-image.nix)
+          grep -q "console=ttyS0" "$envParams"
+          grep -qE "init=/nix/store/[a-z0-9]{32}-nixos-system-.*/prepare-root" "$envParams" \
+            || { echo "FAIL: kernel-params lack init=<toplevel>/prepare-root" >&2; exit 1; }
+
+          # 3. pool wiring: the four env values must resolve INTO the
+          #    four artifacts (farm links dereference to the real files —
+          #    kernel → <linux>/bzImage, initrd → <initrd>/initrd)
+          for f in "$envSquash system.squashfs" "$envKernel bzImage" \
+                   "$envInitrd initrd" "$envParams fegies-ci-kernel-params"; do
+            path="''${f% *}"
+            want="''${f##* }"
+            resolved="$(readlink -f "$path")"
+            case "$(basename "$resolved")" in
+              *"$want") ;;
+              *) echo "FAIL: FEGIES_* env '$path' does not resolve to *$want (got '$resolved')" >&2; exit 1 ;;
+            esac
+          done
+
+          # 4. qemu argv contract in the boot script
+          grep -q -- '-kernel' "$bootScript"
+          grep -q -- '-initrd' "$bootScript"
+          grep -q -- '-append' "$bootScript"
+          grep -q 'FEGIES_SQUASHFS,if=none,read-only=on,format=raw' "$bootScript" \
+            || { echo "FAIL: the store lower drive must be read-only=on,format=raw" >&2; exit 1; }
+          grep -q 'virtio-blk-pci,drive=sqfs-lower,serial=fegies-store' "$bootScript" \
+            || { echo "FAIL: the store lower must ride a virtio-blk device with its serial" >&2; exit 1; }
+          n="$(grep -c 'discard=unmap' "$bootScript" || true)"
+          test "$n" -eq 3 \
+            || { echo "FAIL: expected exactly 3 discard=unmap drives, got $n" >&2; exit 1; }
+          for pair in "upper FEGIES_NIX_UPPER" "tmp FEGIES_TMP_DISK" "repo FEGIES_REPO_DISK"; do
+            d="''${pair% *}"; var="''${pair#* }"
+            grep -q "$var,if=none,format=qcow2,discard=unmap" "$bootScript" \
+              || { echo "FAIL: per-job $d drive must be qcow2 with discard=unmap" >&2; exit 1; }
+          done
+          if grep -q "nixos.qcow2" "$bootScript"; then
+            echo "FAIL: nixos.qcow2 references linger in boot wiring" >&2
+            exit 1
+          fi
+
+          # 5. system.squashfs really is a zstd squashfs
+          unsquashfs -s "$envSquash" | grep -qi "zstd" \
+            || { echo "FAIL: system.squashfs is not zstd-compressed" >&2; exit 1; }
+
+          echo "fegies-ci direct-kernel wiring: OK"
+          touch $out
+        '';
+
+        # ── WORKSTREAM C: empirical kernel-free proof of the stage-2 tree ──
+        #
+        # The squashfs builder's manifest lists every store path the walk
+        # gathered. For THIS pin the walk must contain ZERO store paths
+        # whose hash-stripped basename belongs to the kernel or initrd
+        # derivations (`linux-<version>`, `initrd-linux-<version>`): the
+        # in-builder guard already hard-fails; this check re-states it
+        # from the artifact side (the check's OWN env intentionally
+        # includes the kernel version — the proof is that the squashfs
+        # does NOT contain those store paths).
+        ci-vm-stage2-kernel-free =
+          let
+            probe = lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules
+                { fegies.ci.runnerVm.enable = true; }
+              ];
+            };
+          in
+          pkgs.runCommand "fegies-ci-stage2-kernel-free-check" {
+            nativeBuildInputs = with pkgs; [ gnugrep coreutils gnused ];
+            image = self.packages.${system}.ci-vm;
+            kVer = probe.config.boot.kernelPackages.kernel.version;
+          } ''
+            set -euo pipefail
+            squash="$(readlink -f "$image/system.squashfs")"
+            manifest="$(dirname "$squash")/manifest"
+            [ -e "$manifest" ] || { echo "FAIL: builder manifest missing at $manifest" >&2; exit 1; }
+            [ -n "$kVer" ] || { echo "FAIL: could not probe kernel version" >&2; exit 1; }
+            img="$(sed -E 's/[.]/\\./g' <<<"$kVer")"
+
+            npaths="$(wc -l < "$manifest")"
+            echo "stage-2 tree: $npaths store paths (kernel version $kVer)"
+            test "$npaths" -gt 50 \
+              || { echo "FAIL: suspiciously small stage-2 tree" >&2; exit 1; }
+
+            bad="$(sed -E 's#^/nix/store/[a-z0-9]{32}-##' "$manifest" \
+              | grep -E "^(linux-''${img}|initrd-linux-''${img})(-|$)" || true)"
+            if [ -n "$bad" ]; then
+              echo "FAIL: kernel/initrd store paths inside the stage-2 tree:" >&2
+              printf '%s\n' "$bad" >&2
+              exit 1
+            fi
+
+            # cross-check the diet toplevel (the init=<…>/prepare-root target)
+            # is part of the walk.
+            grep -qE '/nix/store/[a-z0-9]{32}-nixos-system-' "$manifest" \
+              || { echo "FAIL: diet toplevel missing from the manifest" >&2; exit 1; }
+
+            echo "fegies-ci stage-2 tree is kernel/initrd-store-free: OK"
+            touch $out
+          '';
 
         # systemd never auto-instantiates templates: assert the pool module
         # installed one want-linked unit per configured repo × per-repo slot
