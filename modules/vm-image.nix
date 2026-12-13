@@ -55,8 +55,12 @@
 #   * the ENTIRE appliance module set therefore lives in the INITRD:
 #     kvm/kvm-amd/kvm-intel (nested KVM: one mismatch/modprobe miss on the
 #     running arch is expected and tolerated by systemd-modules-load's
-#     SuccessExitStatus, as before), overlay + squashfs + ext4 (the root
-#     chain), virtio networking |storage|PCI, qemu_fw_cfg (CONFIG_FW_CFG_SYSFS=m
+#     SuccessExitStatus, as before; the nested=1 modprobe options ride
+#     along via boot.extraModprobeConfig — see
+#     fegies.ci.runnerVm.nestedKvmHostPassthrough below, and the fegies-ci
+#     nested-kvm status ExecStartPre marker in the runner unit), overlay +
+#     squashfs + ext4 (the root chain), virtio networking |storage|PCI,
+#     qemu_fw_cfg (CONFIG_FW_CFG_SYSFS=m
 #     in this pin — the seed is read from /sys/firmware/qemu_fw_cfg which is
 #     populated by the module pre-pivot, and modules loaded pre-pivot stay
 #     resident), and virtio_console (deviation from the mission's driver set:
@@ -196,6 +200,29 @@ let
     exit 1
   '';
 
+  # Guest journal marker (nested-KVM observability, docs/PLAN.md §7): ONE
+  # stable-format ExecStartPre line emitted at every boot —
+  #   fegies-ci: nested-kvm status: dev-kvm=<present|missing> kvm-intel-nested=<value|absent> kvm-amd-nested=<value|absent>
+  # Values are read from the guest's sysfs and tolerated per-field (absent
+  # = module/parameter missing or unreadable); no sleeps, well under 1 s.
+  # The e2e harness asserts the line's PRESENCE in the decoded guest
+  # journal (values are hardware-dependent and NOT asserted).
+  nestedKvmStatusScript = pkgs.writeShellScript "fegies-ci-nested-kvm-status" ''
+    set -euo pipefail
+    export PATH="${lib.makeBinPath [ pkgs.coreutils ]}"
+
+    read_nested() {
+      local v=""
+      if [ -r "$1" ]; then
+        v="$(tr -d '[:space:]' <"$1" 2>/dev/null || true)"
+      fi
+      printf '%s' "''${v:-absent}"
+    }
+
+    if [ -c /dev/kvm ]; then dev=present; else dev=missing; fi
+    echo "fegies-ci: nested-kvm status: dev-kvm=$dev kvm-intel-nested=$(read_nested /sys/module/kvm_intel/parameters/nested) kvm-amd-nested=$(read_nested /sys/module/kvm_amd/parameters/nested)"
+  '';
+
   # Static runner config; the runtime values (fetch URL) come from the fw_cfg
   # seed and are substituted at boot. Everything sensitive lives under /run
   # (tmpfs, mode 0600).
@@ -309,6 +336,38 @@ in
       default = [ ];
       description = "Extra packages jobs may rely on inside the VM.";
     };
+
+    nestedKvmHostPassthrough = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Pass the nested-KVM modprobe options through to the appliance so the
+        L1 guest's kvm vendor module (loaded from the INITRD, see
+        `boot.initrd.kernelModules`) exposes nested virtualization —
+        pipeline test-VMs inside a job can then boot their own NixOS VMs
+        with `-cpu host`.
+
+        Vendor-appropriate and host-state-dependent: this fleet's dev box is
+        AMD (`kvm_amd nested=1` verified 2026-12-13) — inside the guest the
+        line for the matching CPU is the active one, the mismatching line is
+        inert (modprobe tolerates configuration for a not-loaded module).
+
+        WHERE the options live in this pin (nixpkgs nixos-26.11, pin
+        4d32be5ef474bfdd57d7074c70e61e1f029b62af): there is NO
+        `boot.initrd.extraModprobeConfig`. The appliance loads kvm-*
+        from the INITRD, and `nixos/modules/system/boot/systemd/initrd.nix`
+        copies the real root's modprobe config into the initrd AT BUILD
+        TIME (`"/etc/modprobe.d/nixos.conf".source =
+        config.environment.etc."modprobe.d/nixos.conf".source`; the file
+        carries `boot.extraModprobeConfig`, see
+        `system/boot/modprobe.nix`), while modprobe inside the initrd reads
+        `/etc/modprobe.d` INSIDE the initrd. So ONE setting —
+        `boot.extraModprobeConfig` — is the authoritative initrd-time
+        channel (verified empirically against the built initrd's cpio). The
+        same file also lands in the real root (harmless: nothing loads
+        modules there, `boot.kernelModules = []`).
+      '';
+    };
   };
 
   config = mkIf cfg.enable {
@@ -369,6 +428,24 @@ in
       "qemu_fw_cfg"
       "virtio_console" # guest-agent virtio-serial needs it pre-pivot
     ];
+
+    # Nested-KVM passthrough (default on): the option lines below apply to
+    # the kvm vendor module at LOAD time — and the kvm-* modules load in the
+    # INITRD (see boot.initrd.kernelModules above). The authoritative
+    # channel in this pin is boot.extraModprobeConfig (described in the
+    # option above): the initrd's systemd builder copies the real root's
+    # /etc/modprobe.d/nixos.conf into the initrd, and modprobe in the initrd
+    # reads it there — one setting reaches both /etc trees. The vendor-
+    # mismatching line is inert (modprobe tolerates options for a
+    # not-loaded module); the fleet's dev box is AMD (kvm_amd nested=1
+    # verified 2026-12-13), Intel hosts activate kvm-intel at load.
+    boot.extraModprobeConfig = lib.mkIf cfg.nestedKvmHostPassthrough ''
+      # fegies.ci.runnerVm.nestedKvmHostPassthrough: nested virt for L2
+      # test-VMs inside this appliance (-cpu host). Copied into the INITRD
+      # by systemd/initrd.nix (see the option description for pin evidence).
+      options kvm-intel nested=1
+      options kvm_amd nested=1
+    '';
 
     fileSystems."/" = {
       neededForBoot = true;
@@ -544,14 +621,22 @@ in
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
 
-      # The pin's network-online.target does not block on the DHCP lease
-      # (dhcpcd is only *wanted by* it, `before` is ordering-only): in the
-      # direct-kernel flow the runner started before the slirp lease
-      # existed and one-job's Declare failed with "network is
-      # unreachable". Wait for a default route before declaring (a failing
-      # Pre fails the unit → its ExecStopPost powers the slot off, exactly
-      # like every other fail-fast path).
-      serviceConfig.ExecStartPre = toString waitForRoute;
+      # ExecStartPre, in order (each exactly once):
+      #  1. the nested-kvm status marker (pure sysfs reads, tolerant per
+      #     field, no sleeps) — observability for the remaining nested-KVM
+      #     live gate (docs/PLAN.md §7); e2e asserts this line's PRESENCE
+      #     in the decoded guest journal, values not asserted.
+      #  2. the network wait: the pin's network-online.target does not
+      #     block on the DHCP lease (dhcpcd is only *wanted by* it, `before`
+      #     is ordering-only): in the direct-kernel flow the runner started
+      #     before the slirp lease existed and one-job's Declare failed
+      #     with "network is unreachable". Wait for a default route before
+      #     declaring (a failing Pre fails the unit → its ExecStopPost
+      #     powers the slot off, exactly like every other fail-fast path).
+      serviceConfig.ExecStartPre = [
+        (toString nestedKvmStatusScript)
+        (toString waitForRoute)
+      ];
 
       # The unit (and thereby every job process, host backend included) runs
       # with the boot-rendered nix.conf — substituters, trust keys and the

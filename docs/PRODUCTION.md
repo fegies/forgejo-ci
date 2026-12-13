@@ -26,12 +26,27 @@ and the 9 h attic push token (see Residual risk below).
 ## 2. Host kernel & KVM
 
 - `/dev/kvm` present; the module adds user `fegies-ci-pool` to group `kvm`.
-- Intel hosts: **nested virtualization** must be on —
-  `cat /sys/module/kvm_intel/parameters/nested` must print `Y`; set
-  `kvm_intel nested=1` (modprobe.d conf + reload/reboot). AMD hosts:
-  `kvm_amd nested=1`. The job VM boots with `-cpu host`; without nested
-  virt, guest VM tests either fail or crawl in emulation. *(Nested KVM
-  inside the job VM is still a live gate — PLAN §7.)*
+- **Nested virtualization must be on, vendor-appropriately** — the same
+  sysfs file decides on both vendors:
+  `/sys/module/<vendor-module>/parameters/nested` must read `Y`/`1`, where
+  the vendor module is `kvm_amd` on AMD hosts and `kvm_intel` (modprobe
+  alias `kvm-intel`) on Intel hosts. **This fleet's dev box is AMD** —
+  `kvm_amd` with `nested=1` verified 2026-12-13. The job VM boots with
+  `-cpu host`; without nested virt, guest VM tests either fail or crawl in
+  emulation.
+  - Declarative form: `fegies.ci.nestedKvm.enable = true` writes BOTH
+    modprobe option lines (`options kvm-intel nested=1` +
+    `options kvm_amd nested=1` — the vendor-mismatching line is inert:
+    modprobe tolerates configuration for a not-loaded module) and installs
+    `fegies-ci-nested-kvm-check.service` (boot oneshot; with the pool
+    enabled, every pool slot `require`s it, so a failed check blocks slot
+    starts). If runtime state ever diverges from the static config (module
+    loaded before the options landed), the check fails LOUD in its journal
+    with the hypercall reload remedy: `modprobe -r kvm_amd kvm; modprobe
+    kvm_amd nested=1` (Intel hosts: `kvm_intel`) — or reboot after the
+    options are configured. `systemctl status
+    fegies-ci-nested-kvm-check` shows the verdict offline of any pool
+    activity.
 - The slot units need real device access (`/dev/kvm`): don't layer
   `PrivateDevices=`-style hardening on top by hand.
 
@@ -145,7 +160,10 @@ PATs and atticd's RS256 secret file (§5). Full analysis:
 Per PLAN §7, still to verify on a real host (this file covers the per-host
 prerequisites for each):
 
-- nested KVM inside the job VM (§2 above);
+- nested KVM inside the job VM (§2 above) — host-side config is now
+  declaratively covered (`fegies.ci.nestedKvm.enable`) and the guest's
+  per-boot `nested-kvm status:` journal marker is e2e-asserted; what is
+  still pending is the actual L3 run (a nixos-VM test inside a job VM);
 - real PAT scopes for repo-scoped registration, and the documented-201
   register status code (§1);
 - real `actions/cache` round trip + PR write isolation;

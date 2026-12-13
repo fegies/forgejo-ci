@@ -1055,5 +1055,176 @@ class LibShellGates(unittest.TestCase):
                     f"{proc.stdout}\n{proc.stderr}")
 
 
+# --------------------------------------------------------------------------- #
+# Nested-KVM host check contract (modules/nested-kvm.nix oneshot script)
+#
+#   lib/fegies-ci-nested-kvm-check.sh — decision table (see the script
+#   header): vendor detection prefers kvm_intel, ELSE kvm_amd (sysfs
+#   module dirs are underscore-named; the modprobe.d side of the module
+#   uses the dash alias kvm-intel) — i.e. alias-level detection with
+#   kvm-intel preference. Everything non-OK exits 1 with a LOUD stderr
+#   remedy; exactly one summary line on stdout on success.
+#
+#   Env knobs (tests): FEGIES_SYS_ROOT (sysfs root stub) and
+#   FEGIES_DEV_KVM (device node to probe — the dev/kvm chardev is faked
+#   with /dev/null, an existing chardev on every test host; the sandbox
+#   cannot mknod a real c 10 232 node).
+# --------------------------------------------------------------------------- #
+
+NESTED_KVM_CHECK_NAME = "fegies-ci-nested-kvm-check.sh"
+# timing discipline: budgets <= 60 s, no sleeps (fast probe; the budget is
+# an upper bound well above any realistic execution)
+NESTED_CHECK_TIMEOUT = 60
+
+
+class NestedKvmCheckContractTests(unittest.TestCase):
+    """lib/fegies-ci-nested-kvm-check.sh — host nested-KVM boot oneshot."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.exists(os.path.join(REPO_ROOT, "lib",
+                                           NESTED_KVM_CHECK_NAME)):
+            raise unittest.SkipTest(
+                "lib/fegies-ci-nested-kvm-check.sh not in tree yet")
+
+    # -- fixtures --------------------------------------------------------------
+
+    def _make_sys_root(self, tmp: str, *, intel: str | None = None,
+                       amd: str | None = None, chardevs: bool = True) -> str:
+        """Stub sysfs root: module/<m>/parameters/nested = value.
+
+        A value of None leaves that module absent entirely (no dir at all).
+        Values are written verbatim ('Y'/'1'/'N'/'0'/garbage)."""
+        root = os.path.join(tmp, "sys")
+        for module, value in (("kvm_intel", intel), ("kvm_amd", amd)):
+            if value is None:
+                continue
+            params = os.path.join(root, "module", module, "parameters")
+            os.makedirs(params)
+            write_file(os.path.join(params, "nested"), value + "\n")
+        return root
+
+    def _run_check(self, sys_root: str, dev_node: str | None) \
+            -> subprocess.CompletedProcess:
+        env = dict(script_env())
+        env["FEGIES_SYS_ROOT"] = sys_root
+        if dev_node is not None:
+            # the script defaults to /dev/kvm without this knob; tests stub
+            # it because a real c 10 232 node cannot be mknod'ed unprivileged
+            env["FEGIES_DEV_KVM"] = dev_node
+        path = os.path.join(REPO_ROOT, "lib", NESTED_KVM_CHECK_NAME)
+        return subprocess.run(
+            ["bash", path], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=NESTED_CHECK_TIMEOUT)
+
+    # -- decision table ---------------------------------------------------------
+
+    def test_amd_nested_on_succeeds_with_yaml_or_numeric_values(self):
+        for val in ("1", "Y"):
+            with self.subTest(nested=val):
+                tmp = scratch_dir(self)
+                sys_root = self._make_sys_root(tmp, amd=val)
+                proc = self._run_check(sys_root, "/dev/null")
+                context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+                self.assertEqual(proc.returncode, 0, context)
+                # exactly ONE summary line on stdout (the journal summary)
+                self.assertEqual(
+                    [line for line in proc.stdout.splitlines() if line.strip()],
+                    [proc.stdout.strip()], context)
+                self.assertIn("kvm_amd", proc.stdout)
+                self.assertIn("nested", proc.stdout)
+
+    def test_intel_preferred_when_both_present_and_on(self):
+        tmp = scratch_dir(self)
+        sys_root = self._make_sys_root(tmp, intel="1", amd="0")
+        proc = self._run_check(sys_root, "/dev/null")
+        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+        self.assertEqual(proc.returncode, 0, context)
+        self.assertIn("kvm_intel", proc.stdout)
+
+    def test_intel_only_ok(self):
+        tmp = scratch_dir(self)
+        sys_root = self._make_sys_root(tmp, intel="Y")
+        proc = self._run_check(sys_root, "/dev/null")
+        self.assertEqual(proc.returncode, 0,
+                         f"stderr={proc.stderr!r}")
+        self.assertIn("kvm_intel", proc.stdout)
+
+    def test_no_vendor_module_fails_with_modprobe_remedy(self):
+        tmp = scratch_dir(self)
+        sys_root = self._make_sys_root(tmp)  # both absent (dir missing)
+        proc = self._run_check(sys_root, "/dev/null")
+        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+        self.assertNotEqual(proc.returncode, 0, context)
+        self.assertIn("modprobe", proc.stderr)
+        self.assertTrue(proc.stderr.strip(), context)
+
+    def test_nested_off_on_detected_vendor_fails_with_reload_remedy(self):
+        cases = {
+            "amd-numeric": {"intel": None, "amd": "0"},
+            "amd-letter": {"intel": None, "amd": "N"},
+            "intel-letter": {"intel": "N", "amd": None},
+        }
+        for case, kwargs in cases.items():
+            with self.subTest(case=case, **kwargs):
+                tmp = scratch_dir(self)
+                sys_root = self._make_sys_root(tmp, **kwargs)
+                proc = self._run_check(sys_root, "/dev/null")
+                context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+                self.assertNotEqual(proc.returncode, 0, context)
+                # LOUD remedy: hypercall reload path, names the vendor
+                self.assertIn("modprobe -r", proc.stderr)
+                self.assertIn("reload", proc.stderr)
+                self.assertIn("nested=1", proc.stderr)
+
+    def test_preferred_vendor_off_does_not_fall_through(self):
+        tmp = scratch_dir(self)
+        # kvm_intel present-but-off, kvm_amd on: the check must FAIL naming
+        # kvm_intel (policy: present-but-off never silently falls through)
+        sys_root = self._make_sys_root(tmp, intel="N", amd="1")
+        proc = self._run_check(sys_root, "/dev/null")
+        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+        self.assertNotEqual(proc.returncode, 0, context)
+        self.assertIn("kvm_intel", proc.stderr)
+
+    def test_unreadable_nested_parameter_treated_as_off(self):
+        tmp = scratch_dir(self)
+        params = os.path.join(tmp, "sys", "module", "kvm_amd", "parameters")
+        os.makedirs(params)
+        os.chmod(params, 0o000)  # unreadable parameter dir
+        try:
+            proc = self._run_check(os.path.join(tmp, "sys"), "/dev/null")
+        finally:
+            os.chmod(params, 0o755)
+        self.assertNotEqual(proc.returncode, 0,
+                            f"stderr={proc.stderr!r}")
+
+    def test_dev_kvm_missing_or_not_a_chardev_fails(self):
+        tmp = scratch_dir(self)
+        sys_root = self._make_sys_root(tmp, amd="1")
+        plain_file = write_file(os.path.join(tmp, "not-a-chardev"), "x")
+        for which, dev in (("nonexistent", os.path.join(tmp, "void")),
+                           ("regular file", plain_file)):
+            with self.subTest(dev=which):
+                proc = self._run_check(sys_root, dev)
+                context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+                self.assertNotEqual(proc.returncode, 0, context)
+                self.assertIn("chardev", proc.stderr, context)
+
+    def test_real_host_default_env_is_unstubbed_by_the_knobs(self):
+        # The knobs exist ONLY for tests: with neither knob in the
+        # environment the script must fall back to the real defaults
+        # (/sys + /dev/kvm), which is what the production unit runs with.
+        # Verified indirectly: the DEFAULTS are the strings the knobs
+        # replace — asserted on the script text so the suite stays green
+        # on hosts whose nested-KVM state is anything at all.
+        path = os.path.join(REPO_ROOT, "lib", NESTED_KVM_CHECK_NAME)
+        with open(path, encoding="utf-8") as fh:
+            script = fh.read()
+        self.assertIn('FEGIES_SYS_ROOT:-/sys', script)
+        self.assertIn('FEGIES_DEV_KVM:-/dev/kvm', script)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -267,7 +267,7 @@ runbook, rotation, and the residual-risk statement (§4).
 **Verified 2026-12-12/13** (commands run from the repo; nixos-26.11 pin,
 forgejo-runner v13.3.0, live Forgejo v15.0.12):
 
-- `nix flake check` **green** with **8 checks**:
+- `nix flake check` **green** with **10 checks**:
   - `host-config-wiring` — the all-on host module evaluates to its full
     systemd wiring;
   - `pool-autostart-wiring` — one want-linked
@@ -297,14 +297,31 @@ forgejo-runner v13.3.0, live Forgejo v15.0.12):
     drives and no bootloader/qcow2-root remnants; system.squashfs is a zstd
     squashfs;
   - `ci-vm-stage2-kernel-free` — walks the squashfs builder's manifest
-    (**641 store paths** for this pin), zero kernel/initrd matches.
-- **53 unittest green, 2 environmental skips** (`nix develop -c python3 -m
+    (**641 store paths** for this pin), zero kernel/initrd matches;
+  - `nested-kvm-host-wiring` — with `fegies.ci.nestedKvm.enable = true`
+    (set on the all-on test host): both vendor option lines
+    (`options kvm-intel nested=1` + `options kvm_amd nested=1`) land in
+    `boot.extraModprobeConfig`, the boot-blocking
+    `fegies-ci-nested-kvm-check.service` oneshot exists (Type=oneshot,
+    RemainAfterExit, wantedBy/before multi-user.target), the pool template
+    `requires`+orders after it — and with nestedKvm OFF the pool template
+    stays free of the dependency (the option stands alone);
+  - `ci-vm-nested-kvm-guest` — with
+    `fegies.ci.runnerVm.nestedKvmHostPassthrough` (default `true`): BOTH
+    nested option lines are in the appliance's `boot.extraModprobeConfig`
+    AND the built initrd's `/etc/modprobe.d/nixos.conf` (unpacked from the
+    ci-vm initrd artifact — this pin's initrd copies the real root's
+    modprobe file in, there is no `boot.initrd.extraModprobeConfig`), and
+    the `fegies-ci: nested-kvm status:` journal marker appears exactly
+    once in the runner unit's ExecStartPre (never in its ExecStart).
+- **60 unittest green, 2 environmental skips** (62 collected; `nix develop -c python3 -m
   unittest discover -s tests -v`): the stdlib-only mock of the Forgejo
   v15.0.12 Actions API + script contracts — register (org and repo scope,
   attic seed fields, minimal pattern-scoped grants), prune policy (incl. the
   widened default name prefix and soft-fail), the push-hook semantics (PR
-  skip, `timeout 300`, never-fail), bash-syntax/shellcheck, and the nginx
-  mirror runtime behavior.
+  skip, `timeout 300`, never-fail), the nested-KVM check-script decision
+  table (`FEGIES_SYS_ROOT`/`FEGIES_DEV_KVM` stubs), bash-syntax/shellcheck,
+  and the nginx mirror runtime behavior.
 - `nix build .#ci-vm` yields the **4-artifact linkFarm**:
   `system.squashfs` (zstd, **405 MiB** — cut from the **stage-2 tree**: a
   transitive walk of the diet toplevel's `init`/`etc`/`system-path` trees
@@ -362,9 +379,24 @@ prerequisites: [`PRODUCTION.md`](PRODUCTION.md)):
 - **Guest attic-branch nix.conf render** — contract-tested only so far (unit
   tests drive the seed → `nix.conf`/push-hook render); the e2e boots the
   mirror/upstream branch. *(unverified end-to-end with a real attic seed)*
-- **Nested KVM inside the job VM** (host `kvm_intel nested=1` + `-cpu host`,
-  `/dev/kvm` visible in the guest, no device-cgroup denials) — the
-  requirement the whole design leans on.
+- **Nested KVM inside the job VM** — the requirement the whole design leans
+  on. Vendor-appropriate host config (corrected from the earlier
+  Intel-only assumption): this fleet's dev box is **AMD** — `/sys/module/
+  kvm_amd/parameters/nested` = `1` verified 2026-12-13 — while Intel hosts
+  need `kvm-intel nested=1`. `fegies.ci.nestedKvm.enable = true` now writes
+  both option lines declaratively (`host.attr`-level, reboots/kernel-update
+  safe: the vendor-mismatching line is inert) and installs a boot-time
+  check (`fegies-ci-nested-kvm-check.service`, oneshot; pool slots `require`
+  it) whose failure journal carries the hypercall reload remedy
+  (`modprobe -r kvm_amd kvm; modprobe kvm_amd nested=1` — or reboot after
+  configuring the options; the eval-time guard cannot catch a module loaded
+  before the options landed). **Verified by e2e marker presence**: every
+  guest boot journal now carries
+  `fegies-ci: nested-kvm status: dev-kvm=… kvm-intel-nested=… kvm-amd-nested=…`
+  (the harness asserts the line, not the hardware-dependent values).
+  **The full live gate is still pending**: an actual L3 nixos-VM test
+  inside a job VM (L2 `-cpu host` run, `/dev/kvm` visible in the guest, no
+  device-cgroup denials).
 - **Real `actions/cache` round trip** against the host cache server:
   restore/save hit/miss *and* PR write isolation (fork-PR cache writes
   namespaced away from the base branch).

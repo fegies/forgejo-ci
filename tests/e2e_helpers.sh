@@ -653,8 +653,30 @@ switching to offline nix-upper decode after shutdown"
       say "  runner journal shows poller activity"
     fi
   }
+  # Nested-KVM observability (docs/PLAN.md §7): the runner unit's
+  # ExecStartPre emits exactly one stable-format status line per boot —
+  #   fegies-ci: nested-kvm status: dev-kvm=<present|missing> kvm-intel-nested=<value|absent> kvm-amd-nested=<value|absent>
+  # Presence in the decoded guest journal is the contract; the VALUES are
+  # hardware-dependent (AMD dev box should read kvm-amd-nested=<1>) and are
+  # deliberately NOT asserted here. Skipped only when the journal could not
+  # be read at all (already tolerated upstream: the poll markers carry the
+  # proof of guest liveness in that case).
+  assert_nested_kvm_status_marker() {
+    if [ ! -s "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" ]; then
+      return 0
+    fi
+    if grep -q "fegies-ci: nested-kvm status: dev-kvm=" \
+        "$FEGIES_E2E_ARTIFACTS/runner-journal.txt"; then
+      say "  nested-kvm status marker present in the guest journal: $(grep -m1 'fegies-ci: nested-kvm status:' "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" | head -c 160)"
+    else
+      say "--- runner journal (last 20, marker search) ---"
+      grep -n "fegies-ci" "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" | tail -n 20 || true
+      e2e_fail "guest journal lacks the 'fegies-ci: nested-kvm status: dev-kvm=<...>' marker line (fegies-ci-runner ExecStartPre)"
+    fi
+  }
   if [ "$E2E_JOURNAL_OFFLINE" = no ]; then
     assert_runner_journal_clean
+    assert_nested_kvm_status_marker
   fi
 
   # --- 6. graceful shutdown ------------------------------------------------------------
@@ -730,6 +752,7 @@ switching to offline nix-upper decode after shutdown"
         fi
         say "  offline decode done in $((SECONDS - tc))s (runner journal: $(wc -l < "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" 2>/dev/null) lines)"
         assert_runner_journal_clean
+        assert_nested_kvm_status_marker
         cat "${E2E_STRIPPED[1]}" "$FEGIES_E2E_ARTIFACTS/guest-system.txt" \
           > "$E2E_TMP/merged-evidence.txt" 2>/dev/null || true
         serial="$E2E_TMP/merged-evidence.txt"

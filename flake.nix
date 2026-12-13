@@ -60,6 +60,13 @@
               secretFile = pkgs.writeText "dummy-attic-secret"
                 "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=dummy-attic-secret";
             };
+            # Nested-KVM capability guarantee (vendor-appropriate: this
+            # dev box is AMD — kvm_amd nested=1 verified 2026-12-13;
+            # Intel hosts use kvm-intel nested=1): declarative modprobe
+            # option lines + boot-blocking check oneshot; the pool
+            # template (checked below) requires it only when the pool is
+            # enabled too.
+            fegies.ci.nestedKvm.enable = true;
             fegies.ci.pool = {
               enable = true;
               image = self.packages.${system}.ci-vm;
@@ -408,6 +415,184 @@
             printf '%s\n' "$FEGIES_NIX_MIRROR_STUB_PORT" > $out/stub-port
             printf '%s\n' "$FEGIES_NIX_MIRROR_URL" > $out/mirror-url
             ln -s "$FEGIES_NGINX_BIN" $out/bin/nginx
+          '';
+
+        # ── fegies.ci.nestedKvm (host capability option) ────────────────────
+        #
+        # With nestedKvm.enable = true (set on testHost above) and the pool
+        # enabled:
+        #   1. BOTH vendor option lines land in boot.extraModprobeConfig
+        #      (vendor-agnostic: the kvm-intel line is inert on the AMD dev
+        #      box, kvm_amd on Intel hosts);
+        #   2. the boot-blocking oneshot fegies-ci-nested-kvm-check exists
+        #      (Type=oneshot, RemainAfterExit, wantedBy+before
+        #      multi-user.target);
+        #   3. the pool template requires + orders after the check unit;
+        #   4. with nestedKvm OFF (probe host), the pool template stays
+        #      free of the dependency (the option stands alone as a host
+        #      guarantee when pool.enable = false).
+        nested-kvm-host-wiring =
+          let
+            offProbe = lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules
+                {
+                  fegies.ci.pool = {
+                    enable = true;
+                    image = self.packages.${system}.ci-vm;
+                    forgejo.runnerTokenFile = pkgs.writeText "off-probe-token" "dummy";
+                    cacheSecretFile = pkgs.writeText "off-probe-secret" "dummy";
+                    repos = [
+                      {
+                        name = "offProbeRepo";
+                        slots = 1;
+                        runnerTokenFile = pkgs.writeText "off-probe-repo-token" "dummy";
+                      }
+                    ];
+                  };
+                  # fegies.ci.nestedKvm deliberately unset (default false).
+                }
+              ];
+            };
+          in
+          pkgs.runCommand "fegies-ci-nested-kvm-host-wiring-check" {
+            modprobeRoot = testHost.config.boot.extraModprobeConfig;
+            checkExecStart = toString testHost.config.systemd.services.fegies-ci-nested-kvm-check.serviceConfig.ExecStart;
+            checkWantedBy = toString testHost.config.systemd.services.fegies-ci-nested-kvm-check.wantedBy;
+            checkBefore = toString testHost.config.systemd.services.fegies-ci-nested-kvm-check.before;
+            checkType = toString testHost.config.systemd.services.fegies-ci-nested-kvm-check.serviceConfig.Type;
+            checkRemainAfterExit = toString testHost.config.systemd.services.fegies-ci-nested-kvm-check.serviceConfig.RemainAfterExit;
+            templateAfter = toString testHost.config.systemd.services."fegies-ci-pool@".after;
+            templateRequires = toString testHost.config.systemd.services."fegies-ci-pool@".requires;
+            templateAfterOff = toString offProbe.config.systemd.services."fegies-ci-pool@".after;
+            templateRequiresOff = toString offProbe.config.systemd.services."fegies-ci-pool@".requires;
+            nativeBuildInputs = with pkgs; [ gnugrep coreutils ];
+          } ''
+            set -euo pipefail
+
+            # 1. vendor-agnostic modprobe options, both lines present verbatim
+            printf '%s\n' "$modprobeRoot" > modprobeRoot.txt
+            grep -qF 'options kvm-intel nested=1' modprobeRoot.txt
+            grep -qF 'options kvm_amd nested=1' modprobeRoot.txt
+
+            # 2. check unit shape: boot-blocking oneshot, precise dependencies
+            [ "$checkType" = "oneshot" ] || { echo "FAIL: check unit Type=$checkType" >&2; exit 1; }
+            [ "$checkRemainAfterExit" = "1" ] || { echo "FAIL: check unit RemainAfterExit=$checkRemainAfterExit" >&2; exit 1; }
+            case "$checkWantedBy" in *"multi-user.target"*) ;; *) echo "FAIL: wantedBy=$checkWantedBy" >&2; exit 1;; esac
+            case "$checkBefore" in *"multi-user.target"*) ;; *) echo "FAIL: before=$checkBefore" >&2; exit 1;; esac
+            case "$checkExecStart" in
+              *fegies-ci-nested-kvm-check.sh) ;;  # store path basename
+              *) echo "FAIL: check unit does not exec the lib script (ExecStart=$checkExecStart)" >&2; exit 1;;
+            esac
+
+            # 3. pool template depends on the check (after AND requires)
+            case "$templateAfter" in
+              *"fegies-ci-nested-kvm-check.service"*) ;;
+              *) echo "FAIL: pool template after=$templateAfter misses the check unit" >&2; exit 1;;
+            esac
+            case "$templateRequires" in
+              *"fegies-ci-nested-kvm-check.service"*) ;;
+              *) echo "FAIL: pool template requires=$templateRequires misses the check unit" >&2; exit 1;;
+            esac
+
+            # 4. the dependency is conditional (nestedKvm off ⇒ untouched)
+            combined_off="$templateAfterOff|$templateRequiresOff"
+            case "$combined_off" in
+              *"fegies-ci-nested-kvm-check"*) echo "FAIL: check unit referenced with nestedKvm disabled (after=$templateAfterOff requires=$templateRequiresOff)" >&2; exit 1;;
+            esac
+
+            echo "fegies-ci nested-kvm host wiring: OK (modprobe lines + check oneshot + pool requires/after; off-probe clean)"
+            touch $out
+          '';
+
+        # ── fegies.ci.runnerVm.nestedKvmHostPassthrough (guest side) ────────
+        #
+        # The appliance's kvm-* modules load in the INITRD; in this pin the
+        # initrd-copied /etc/modprobe.d/nixos.conf (system/boot/systemd/
+        # initrd.nix: ".source = environment.etc."modprobe.d/nixos.conf".
+        # source") is the authoritative modprobe option channel — asserted
+        # here twice:
+        #   a) at eval level: boot.extraModprobeConfig carries BOTH option
+        #      lines by default (option default = true);
+        #   b) empirically: the BUILT initrd's /etc/modprobe.d/nixos.conf
+        #      (unpacked from the ci-vm linkFarm's initrd artifact) carries
+        #      them too — this pins the initrd-time mechanism, not just the
+        #      option evaluation.
+        # Plus the guest journal marker (ExecStartPre): present EXACTLY
+        # once in the runner unit and never in its ExecStart.
+        ci-vm-nested-kvm-guest =
+          let
+            probe = lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules
+                { fegies.ci.runnerVm.enable = true; } # nestedKvmHostPassthrough default
+              ];
+            };
+          in
+          pkgs.runCommand "fegies-ci-vm-nested-kvm-guest-check" {
+            nativeBuildInputs = with pkgs; [ coreutils gnugrep zstd cpio ];
+            inherit (bootArtifacts) initrd;
+            # The file the initrd's /etc/modprobe.d/nixos.conf SYMLINK points
+            # at must be an explicit input: the nix sandbox mounts only the
+            # check's closure, so the symlink inside the extracted initrd
+            # cpio would otherwise dangle (its target is an input of the
+            # initrd drv, not of THIS check).
+            modprobeConf = probe.config.environment.etc."modprobe.d/nixos.conf".source;
+            modprobeRoot = probe.config.boot.extraModprobeConfig;
+            passthroughDefault = toString probe.config.fegies.ci.runnerVm.nestedKvmHostPassthrough;
+            execStartPre =
+              lib.concatStringsSep "\n"
+                (map toString probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStartPre);
+            # ExecStart / ExecStartPre at MODULE level are script PATHS — the
+            # marker TEXT lives inside the nested-kvm-status writeShellScript
+            # file, so both files are inputs for content greps below.
+            markerScript =
+              builtins.elemAt probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStartPre 0;
+            runnerExecStart = probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStart;
+          } ''
+            set -euo pipefail
+
+            # (a) eval level ------------------------------------------------
+            [ "$passthroughDefault" = "1" ] \
+              || { echo "FAIL: nestedKvmHostPassthrough default is '$passthroughDefault'" >&2; exit 1; }
+            printf '%s\n' "$modprobeRoot" > modprobeRoot.txt
+            grep -qF 'options kvm-intel nested=1' modprobeRoot.txt
+            grep -qF 'options kvm_amd nested=1' modprobeRoot.txt
+
+            # (b) built initrd ----------------------------------------------
+            rm -rf rd && mkdir rd
+            zstd -dc "$initrd" > initrd.cpio
+            (cd rd && cpio -i -m -u < ../initrd.cpio) > /dev/null 2>&1 || true
+            link="$(readlink rd/etc/modprobe.d/nixos.conf 2>/dev/null || true)"
+            [ -n "$link" ] \
+              || { echo "FAIL: rd/etc/modprobe.d/nixos.conf missing in the built initrd (modprobe.d copy absent)" >&2; exit 1; }
+            case "$link" in
+              "$modprobeConf") ;;  # the pin's copy mechanism: initrd ships the real-root file
+              *) echo "FAIL: initrd /etc/modprobe.d/nixos.conf -> '$link', expected $modprobeConf" >&2; exit 1;;
+            esac
+            grep -qF 'options kvm-intel nested=1' "$modprobeConf"
+            grep -qF 'options kvm_amd nested=1' "$modprobeConf"
+
+            # (c) the journal marker: exactly once per boot — its text lives
+            # in the nested-kvm-status ExecStartPre SCRIPT (first entry),
+            # never in the runner's main ExecStart script; the unit carries
+            # exactly two ExecStartPre entries (marker, wait-net).
+            n_pre_paths="$(printf '%s\n' "$execStartPre" | grep -cF 'fegies-ci-nested-kvm-status' || true)"
+            [ "''${n_pre_paths:-0}" -eq 1 ] \
+              || { echo "FAIL: expected exactly one nested-kvm-status ExecStartPre path (count=$n_pre_paths): $execStartPre" >&2; exit 1; }
+            n_entries="$(printf '%s\n' "$execStartPre" | grep -c . || true)"
+            [ "''${n_entries:-0}" -eq 2 ] \
+              || { echo "FAIL: runner unit must have exactly 2 ExecStartPre (marker + wait-net), got $n_entries: $execStartPre" >&2; exit 1; }
+            grep -qF 'fegies-ci: nested-kvm status: dev-kvm=' "$markerScript" \
+              || { echo "FAIL: marker text missing from the status script $markerScript" >&2; exit 1; }
+            n_start="$(grep -cF 'fegies-ci: nested-kvm status: dev-kvm=' "$runnerExecStart" || true)"
+            [ "''${n_start:-0}" = 0 ] \
+              || { echo "FAIL: marker must not appear in the runner ExecStart script (count=$n_start)" >&2; exit 1; }
+
+            echo "fegies-ci nested-kvm guest passthrough: OK (initrd nixos.conf carries the option lines; marker in ExecStartPre exactly once)"
+            touch $out
           '';
 
         # WORKSTREAM B: repo-scope plumbing — the slot wrapper exports the

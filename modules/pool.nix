@@ -51,6 +51,12 @@ let
   # disabled.
   attic = config.fegies.ci.atticCache;
   atticEnabled = attic.enable or false;
+  # Cross-module: nested-KVM boot check (modules/nested-kvm.nix) — optional
+  # and STANDALONE: when only nestedKvm.enable is set (pool disabled) the
+  # check unit still exists as a host guarantee; the dependency below is
+  # added only when BOTH nestedKvm.enable and pool.enable. `or false`
+  # keeps this module evaluable without fegies.ci.nestedKvm imported.
+  nestedKvmEnabled = config.fegies.ci.nestedKvm.enable or false;
 
   # Plain shell scripts (all tools resolved via PATH inside them).
   registerScript = ./../lib/fegies-ci-register.sh;
@@ -296,7 +302,19 @@ in
       description = "Fegies CI runner VM slot %i (ephemeral runner, one job)";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
-      after = [ "network-online.target" ];
+      # Nested-KVM boot check (modules/nested-kvm.nix), when enabled: the
+      # check is wanted+before multi-user.target; `requires` propagates its
+      # failure ("dependency failed"), so a host whose runtime kvm state
+      # diverges from the declared modprobe options cannot start slots —
+      # the check's LOUD remedy is the first thing in the journal. Empty
+      # optionals keep byte-stable semantics when nestedKvm is off.
+      after = [ "network-online.target" ]
+        ++ lib.optionals nestedKvmEnabled [
+          "fegies-ci-nested-kvm-check.service"
+        ];
+      requires = lib.optionals nestedKvmEnabled [
+        "fegies-ci-nested-kvm-check.service"
+      ];
 
       path = with pkgs; [
         curl

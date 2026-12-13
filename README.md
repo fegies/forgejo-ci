@@ -5,8 +5,8 @@ VM per build job**, host-managed, with a controlled, repo-scoped build cache.
 
 - Design rationale and rollout plan: [`docs/PLAN.md`](docs/PLAN.md)
 - based on **stable nixpkgs** (`nixos-26.11`)
-- status (2026-12-13): `nix flake check` green (8 checks), 53 unit tests green
-  (2 environmental skips), and the e2e harness **green** (`nix run .#e2e`,
+- status (2026-12-13): `nix flake check` green (10 checks), 60 unit tests
+  green (2 environmental skips), and the e2e harness **green** (`nix run .#e2e`,
   real KVM direct-kernel boot of the runner image against a mock Forgejo —
   boot ~7 s, ~83 s wall) — see
   [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation);
@@ -70,8 +70,8 @@ class as repo R trusting its own workflows. See the
 ## Verification status
 
 ```bash
-nix flake check                                          # 8 checks: wiring + mirror + attic + direct-kernel
-nix develop -c python3 -m unittest discover -s tests -v  # 55 tests: 53 green, 2 environmental skips
+nix flake check                                          # 10 checks: wiring + mirror + attic + direct-kernel + nested-kvm
+nix develop -c python3 -m unittest discover -s tests -v  # 62 tests: 60 green, 2 environmental skips
 nix run .#e2e                                            # e2e harness — real KVM direct-kernel boot (expects /dev/kvm)
 ```
 
@@ -102,6 +102,7 @@ production use: [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementa
               secretFile = "/path/to/cache-secret";   # openssl rand -hex 32
             };
             nixMirror.enable = true;                  # pull-through mirror of cache.nixos.org, loopback :4129
+            nestedKvm.enable = true;                  # nested-KVM host guarantee (dev box: AMD, kvm_amd nested=1) — modprobe options + boot-time check gates slots
             atticCache = {
               enable = true;                          # per-repo attic caches, loopback :4130
               secretFile = "/path/to/atticd-env";     # ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=…
@@ -154,10 +155,12 @@ jobs:
 | `modules/cache-server.nix` | host-side: persistent `forgejo-runner cache-server` (loopback bind) |
 | `modules/nix-mirror.nix` | host-side: nginx pull-through mirror of `cache.nixos.org` (loopback :4129, size-capped `proxy_cache`, signed byte-passthrough) |
 | `modules/attic-cache.nix` | host-side: `atticd` on loopback :4130 + idempotent per-repo cache bootstrap (public caches + public-key ledger) |
+| `modules/nested-kvm.nix` | host-side: `fegies.ci.nestedKvm` — vendor-agnostic nested-KVM guarantee (`kvm_amd`/`kvm-intel` nested=1 modprobe options + boot-blocking `fegies-ci-nested-kvm-check` oneshot; pool slots require it) |
 | `modules/vm-image.nix` | guest-side: per-job runner VM appliance (direct-kernel boot: overlay root over the squashfs store, fw_cfg seed → one-job → poweroff; boot-rendered `nix.conf` + push hook) |
 | `lib/fegies-ci-register.sh` | env-parametrized: POST registration (org- or repo-scoped), mint the slot's attic token, write seed JSON + ledger line |
 | `lib/fegies-ci-boot.sh` | env-parametrized: fresh per-job disks + direct-kernel qemu argv (`-kernel/-initrd/-append`), `exec` qemu as the unit's PID 1 |
 | `lib/fegies-ci-prune.sh` | env-parametrized: ledger replay → `DELETE` stale runners (soft-fails on API errors) |
+| `lib/fegies-ci-nested-kvm-check.sh` | env-parametrized: host nested-KVM verdict (vendor module + `nested` Y/1 + `/dev/kvm` chardev); LOUD reload/remedy journal on failure |
 | `lib/fegies-ci-nix-push-hook.sh` | guest-side nix `post-build-hook`: `attic push --no-closure` of `OUT_PATHS` (never fails the build; skips `pull_request` events) |
 | `lib/mk-runner-image.nix` | builds the four direct-kernel artifacts from the VM config (kernel-free zstd squashfs of the stage-2 tree + kernel/initrd/kernel-params) |
 | `tests/` | mock Forgejo (v15.0.12 Actions API subset) + unittest contracts (register/prune/push-hook/nix-mirror) + the e2e harness |
