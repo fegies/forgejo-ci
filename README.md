@@ -86,7 +86,7 @@ production use: [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementa
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    fegies-ci.url = "git+https://gitea.fegies.me/fegies/fegies-ci.git";
+    fegies-ci.url = "git+https://gitea.fegies.me/fegies/forgejo-ci.git";
     # while unpublished: "path:~/projects/fegies-ci"
   };
 
