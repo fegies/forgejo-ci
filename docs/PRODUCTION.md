@@ -9,10 +9,13 @@ still-to-verify).
 
 | Secret | Purpose | How | Consumed by |
 | --- | --- | --- | --- |
-| Org API token | housekeeping only: prune lists/deletes `/orgs/{org}/actions/runners` (expected to cover org- and repo-scoped runners — `TODO(live)`, pool.nix) | Forgejo PAT for org `fegies`. Minimal scopes **still to pin live** (`write:action` vs `write:organization` — PLAN §7) | `fegies.ci.pool.forgejo.runnerTokenFile` |
-| Per-repo PAT (one per pool repo) | repo-scoped runner registration `POST /api/v1/repos/{owner}/{repo}/actions/runners` | Forgejo PAT scoped to **that repo's** Actions admin; scopes still to pin live (PLAN §7) | `fegies.ci.pool.repos[].runnerTokenFile` |
+| Org API token | org-scoped ephemeral runner registration `POST /orgs/{org}/actions/runners` (slot template `runner-token`) and orphan-runner `DELETE` (dispatcher) | Forgejo PAT for org `fegies` (org admin/Actions admin; exact scope still to pin live — PLAN §7) | `fegies.ci.pool.forgejo.runnerTokenFile` |
+| Read-only org dispatch token | dispatcher polls `GET /orgs/{org}/actions/runners/jobs` + reads `GET /orgs/{org}/repos` | Forgejo **read-only** org PAT for `fegies` (`read:organization`/`read:repository` — pin exact scope live) | `fegies.ci.pool.dispatchTokenFile` (`fegies-ci-dispatch-token`) |
 | Cache HMAC secret | shared between the host cache server and every in-VM cache proxy; **must match byte-for-byte** | `openssl rand -hex 32`, stored in one host-side file | *both* `fegies.ci.cacheServer.secretFile` **and** `fegies.ci.pool.cacheSecretFile` |
-| atticd RS256 secret | signs/verifies the per-slot attic push tokens (each minted fresh at slot boot) | `openssl genrsa -traditional 4096 \| base64 -w0` into an env file: `ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=…` | `fegies.ci.atticCache.secretFile` |
+| atticd RS256 secret | signs/verifies the per-job attic push tokens (minted fresh per launch) | `openssl genrsa -traditional 4096 \| base64 -w0` into an env file: `ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=…` | `fegies.ci.atticCache.secretFile` |
+
+Per-repo PATs are **not needed** (registration is org-scoped; repo scoping comes
+from the job row's `repo_id` + the repo-scoped attic token).
 
 The **nix mirror has no secrets**: it is a signed byte-passthrough proxy of
 `cache.nixos.org` (`.narinfo` signatures pass through untouched) — nothing to
@@ -21,7 +24,8 @@ protect, nothing to rotate.
 Host-side files reach units via `LoadCredential` (or the atticd
 `environmentFile`) and never enter a job VM's reach except where §4 of PLAN
 says they do: the seed carries the runner uuid/token, the cache HMAC secret
-and the 9 h attic push token (see Residual risk below).
+and the 9 h attic push token (see Residual risk below). The org runner token
+and the read-only dispatch token never enter a VM.
 
 ## 2. Host kernel & KVM
 
@@ -39,8 +43,8 @@ and the 9 h attic push token (see Residual risk below).
     `options kvm_amd nested=1` — the vendor-mismatching line is inert:
     modprobe tolerates configuration for a not-loaded module) and installs
     `fegies-ci-nested-kvm-check.service` (boot oneshot; with the pool
-    enabled, every pool slot `require`s it, so a failed check blocks slot
-    starts). If runtime state ever diverges from the static config (module
+    enabled, the slot template and dispatcher `require` it, so a failed
+    check blocks slot starts). If runtime state ever diverges from the static config (module
     loaded before the options landed), the check fails LOUD in its journal
     with the hypercall reload remedy: `modprobe -r kvm_amd kvm; modprobe
     kvm_amd nested=1` (Intel hosts: `kvm_intel`) — or reboot after the
@@ -48,52 +52,66 @@ and the 9 h attic push token (see Residual risk below).
     fegies-ci-nested-kvm-check` shows the verdict offline of any pool
     activity.
 - The slot units need real device access (`/dev/kvm`): don't layer
-  `PrivateDevices=`-style hardening on top by hand.
+  `PrivateDevices=`-style hardening on top by hand. The host kernel config
+  otherwise stays unchanged (KVM + nested virt, kvm group membership for
+  `fegies-ci-pool`).
 
 ## 3. Sizing
 
+Sizing is **peak**, not steady-state: the pool is on-demand, so idle cost is
+~0 (no warm VMs; only the 64 M dispatcher). Budget for all slots being busy at
+once:
+
 | Resource | Formula | Defaults |
 | --- | --- | --- |
-| RAM | `Σ(repos[].slots) × (memory + ~512 M QEMU overhead) ≤ host RAM` | 3 slots × (2048 M + 512 M) ≈ 7.5 GiB |
+| RAM | `Σ(repos[].slots) × (memory + 512 M QEMU overhead) + 64 M dispatcher ≤ host RAM`; `fegies-ci-vms.slice` `MemoryMax` = same sum (or `pool.vmsMemoryMax`) as a hard ceiling; admission also gates on `MemAvailable ≥ minFreeMiB` | 3 slots × (2048 M + 512 M) ≈ 7.5 GiB + 64 M |
 | CPU | `cpus × Σ(repos[].slots) ≤ host cores − 2` (headroom for host + cache/mirror/atticd) | 4 vCPU × 3 slots = 12 |
 | Disk — image | read-only in the Nix store: `system.squashfs` ≈ **405 MiB** (zstd) + kernel 14 MiB + initrd 27 MiB | ~0.5 GiB |
-| Disk — per job | **three thin qcow2** per slot under `/var/lib/fegies-ci-pool` (virtual caps `nixUpperDiskSize`/`tmpDiskSize`/`repoDiskSize`, allocated only as jobs write, `discard=unmap`, deleted after the job) | 40 G + 16 G + 8 G logical per slot |
+| Disk — per job | **three raw sparse files** (`upper.raw`/`tmp.raw`/`repo.raw`) in `/var/lib/fegies-ci-pool/jobs/<repo>.<handle>/`, created via `set_len` (no qcow2, no `qemu-img`), physical growth only as the job writes, removed by the dispatcher's job-dir sweep after the unit exits (`diskGraceSeconds`) | 40 G + 16 G + 8 G logical per running job |
 | Disk — nix mirror | nginx pull-through cache, LRU-evicted at the cap | ≤ `nixMirror.maxCacheSize` (default 100 G) |
 | Disk — attic | local sqlite + storage dir under `/var/lib/atticd`, grows with what jobs push (age-based GC off until `atticCache.retentionPeriod` is set) | unbounded until retention is tuned |
 | Disk — Actions cache | `/var/lib/fegies-ci-cache`; 7 d unused / 30 d absolute retention built into `forgejo-runner` | modest |
 
-Raising `fegies.ci.pool.memory` requires bumping the slot unit's
-`MemoryHigh`/`MemoryMax` (module defaults `3G`/`4G`) in the same change —
-the VM must fit inside the unit budget, and the unit budget inside the host.
+The slot unit's `MemoryMax` is derived (`pool.memory + 512M`, `MemoryHigh`
+`memory + 256M`) and the slice `MemoryMax` is the sum over slots, so raising
+`fegies.ci.pool.memory` propagates automatically — but the VM must still fit
+inside the unit budget and the unit budget inside the host. The pool's
+`runtimeMaxSec` (default `2h30m`) must stay below the 9h attic token validity
+(asserted by the module) and above the guest job timeout (default 2h).
 
 ## 4. On-call runbook
 
 ```bash
-# Watch everything (slot = one qemu PID 1 per <repo>.<n>; timers for prune/pool-reset)
-journalctl -u 'fegies-ci-pool@*' -u fegies-ci-prune \
-  -u fegies-ci-pool-reset -u fegies-ci-cache-server \
-  -u fegies-ci-nix-mirror -u atticd -u fegies-ci-attic-bootstrap -f
+# Watch everything (dispatcher + one qemu PID 1 per <repo>.<handle> job)
+journalctl -u fegies-ci-pool-dispatch -u 'fegies-ci-pool@*' \
+  -u fegies-ci-cache-server -u fegies-ci-nix-mirror -u atticd \
+  -u fegies-ci-attic-bootstrap -f
 
-# Burned StartLimitBurst (fail-loop, e.g. revoked PAT): the fleet
-# self-heals via fegies-ci-pool-reset.timer (every 10 min); manual:
-systemctl reset-failed 'fegies-ci-pool@*'
+# List / stop job instances (template: one instance per waiting job)
+systemctl list-units 'fegies-ci-pool@*'
+systemctl stop 'fegies-ci-pool@projectMercury.<handle>'
 
-# Recycle one slot by hand (drops the job running in it, if any; the next
-# boot registers a fresh runner and mints a fresh attic token):
-systemctl restart fegies-ci-pool@projectMercury.1
+# Dispatcher decision trail (dry-run with pool.dryRun = true logs actions only)
+journalctl -u fegies-ci-pool-dispatch -n 200 --no-pager
 
 # attic caches re-created / public keys re-recorded (idempotent oneshot):
 systemctl restart fegies-ci-attic-bootstrap
 ```
 
-- **Prune ledger**: `/var/lib/fegies-ci-pool/registered-runners`, one
-  `<id> <epoch> <slot-instance>` line per registration, trimmed to the last
-  500 lines. `fegies-ci-prune.timer` runs every 30 min
-  (`fegies.ci.pool.prune.interval`); entries older than `maxIdle` (default
-  `24h`) whose runner still exists server-side get `DELETE`d (name-prefix
-  safety belt, default `fegies-ci-` — covers org-scope `fegies-ci-slot-<n>`
-  and repo-scope `fegies-ci-<repo>-<n>`; 404 counts as success, API errors
-  soft-fail).
+- **Dispatcher**: `fegies-ci-pool-dispatch.service` (User=fegies-ci-pool,
+  `MemoryMax=64M`, `Restart=always`); polls the org jobs list and starts/stops
+  `fegies-ci-pool@<repo>.<handle>.service` via a polkit rule granting ONLY
+  `manage-units` start/stop on `fegies-ci-pool@*`. Template instances have no
+  `Restart=`; the dispatcher owns retry (`maxLaunchesPerHandle`, in memory,
+  lost on restart — reconcile is idempotent from systemd unit state + Forgejo).
+  No prune ledger, no prune/pool-reset timers.
+- **Orphan sweep**: the dispatcher DELETEs `fegies-ci-*` ephemeral runners
+  that have no live unit/job dir (404 counts as success, API errors
+  soft-fail), and removes stale job dirs under
+  `/var/lib/fegies-ci-pool/jobs/<repo>.<handle>/` (no live unit && age >
+  `diskGraceSeconds`, default 120 s). Stuck disk? check
+  `systemctl list-units 'fegies-ci-pool@*'` first, then remove the dir by
+  hand only if its unit is gone.
 - **Cache server**: state in `/var/lib/fegies-ci-cache`; retention 7 d
   unused / 30 d absolute (built into `forgejo-runner`); listens on
   `127.0.0.1:4127` by default config.
@@ -102,38 +120,43 @@ systemctl restart fegies-ci-attic-bootstrap
   debug cache hits *through the guest* via the `X-Fegies-Nix-Cache` response
   header (MISS/HIT/EXPIRED).
 - **atticd**: state under `/var/lib/atticd` (sqlite `server.db` + `storage/`);
-  per-repo public-key ledger `/var/lib/fegies-attic/cache-keys` (NDJSON,
+  per-repo public-key map `/var/lib/fegies-attic/cache-keys` (NDJSON,
   0644 — values are public by definition, nix.conf trust anchors); the
   bootstrap oneshot is idempotent (create only on `cache info` miss).
 - **Guest store caveat**: the VM's store is the kernel-free stage-2 squashfs,
   deliberately **not a complete closure** (kernel/initrd derivations
   excluded) — never run `nix-store --verify` inside a job VM (it would
   report missing references). This is by design, not corruption.
-- A slot unit that fails repeatedly *and* stays in failed state means the
-  reset timer is not running — check `systemctl list-timers`.
+- A job unit that fails stays failed until the dispatcher's relaunch cap is
+  exhausted or the job leaves `waiting`; check the dispatcher journal for the
+  stop reason (stale claim / launch error) rather than a reset timer.
 
 ## 5. Rotation
 
-- **Per-repo PATs** (on off-boarding or suspected leak): replace the
-  `repos[].runnerTokenFile` contents, then restart that repo's pool slots
-  (`systemctl restart 'fegies-ci-pool@<repo>.*'`; they read the credential at
-  unit start). Running job VMs are unaffected — the PAT never enters a VM.
-- **Org API token** (housekeeping/prune): replace the
-  `forgejo.runnerTokenFile` contents, then restart the prune unit and pool
-  slots (the slot template carries it as a fallback credential).
-- **Attic push tokens: nothing to rotate by hand** — every slot boot mints a
-  fresh 9 h token (pattern-scoped to that repo's cache); recycling slots
-  (`RuntimeMaxSec` churn or manual restart) rolls them automatically.
+- **Org API token** (`forgejo.runnerTokenFile`: registration + orphan
+  DELETE): replace the file contents, then restart the dispatcher and the
+  slot template's future instances (`systemctl restart
+  fegies-ci-pool-dispatch`; job instances read the credential at launch).
+  Running job VMs are unaffected — the token never enters a VM, and its
+  ephemeral runner token is single-use.
+- **Read-only org dispatch token** (`dispatchTokenFile`, credential
+  `fegies-ci-dispatch-token`): replace the file contents, then
+  `systemctl restart fegies-ci-pool-dispatch`. Never enters a VM.
+- **Per-repo PATs: gone** — no per-repo token files exist anymore.
+- **Attic push tokens: nothing to rotate by hand** — every launch mints a
+  fresh 9 h token (pattern-scoped to that repo's cache; validity asserted >
+  `runtimeMaxSec`); each job's token dies with its unit.
 - **atticd RS256 secret** (only on suspected leak — rotating invalidates
   every live attic token): regenerate with `openssl genrsa -traditional 4096
-  | base64 -w0` → update the env file → `systemctl restart atticd` → recycle
-  all slots so the next registrations mint tokens against the new key.
+  | base64 -w0` → update the env file → `systemctl restart atticd` → new
+  launches mint against the new key immediately; in-flight jobs keep their
+  old token until their `RuntimeMaxSec` (stop them manually if needed).
 - **Cache HMAC secret** (quarterly, and after any suspected job compromise):
   `openssl rand -hex 32` → update the secret file →
-  `systemctl restart fegies-ci-cache-server` → recycle all slots
-  (`systemctl restart 'fegies-ci-pool@*'`; or let the 8 h `RuntimeMaxSec`
-  churn absorb it). Pick a quiet window: in-flight VMs still sign with the
-  old secret, so their cache restore/save fails until recycled.
+  `systemctl restart fegies-ci-cache-server` → new launches get the new
+  secret; stop in-flight job units to recycle (`systemctl stop
+  'fegies-ci-pool@*'`). Pick a quiet window: in-flight VMs still sign with
+  the old secret, so their cache restore/save fails until recycled.
 - **Nix mirror: no secrets** — nothing to rotate.
 
 ## 6. Residual risk (accepted, host-owned)
@@ -144,15 +167,17 @@ in-VM runner — so a malicious job can read the whole seed: uuid, ephemeral
 runner token, cache HMAC secret and the 9 h attic push token. The runner
 token is dead after the single job (server-enforced). The attic token is the
 deliberate exposure (the job's nix needs it to push build outputs); its
-blast radius is contained by construction — repo-pinned slots make it
-pattern-scoped to **that repo's cache only**, its 9 h TTL dies with the slot
-budget, and atticd binds **host loopback**. The push hook's `pull_request`
+blast radius is contained by construction — the dispatcher launches a job
+only for a waiting row whose `repo_id` maps to a configured repo, the token is
+pattern-scoped to **that repo's cache only**, its 9 h TTL outlives the 2h30m
+`RuntimeMaxSec` by construction, and atticd binds **host loopback**. The push hook's `pull_request`
 guard is depth-of-defense only (a malicious root job can bypass any in-VM
 guard), so a malicious fork-PR can poison **only its own repo's** cache for
 ≤9 h — the same residual class as repo R trusting its own workflows. The
 cache HMAC secret remains the one cross-repo capability (forged Actions-cache
 requests for any repo until rotated). The long-lived secrets are only the
-PATs and atticd's RS256 secret file (§5). Full analysis:
+two org tokens (registration + read-only dispatch) and atticd's RS256 secret
+file (§5). Full analysis:
 [`PLAN.md §4`](PLAN.md).
 
 ## 7. Live gates before production
@@ -164,8 +189,12 @@ prerequisites for each):
   declaratively covered (`fegies.ci.nestedKvm.enable`) and the guest's
   per-boot `nested-kvm status:` journal marker is e2e-asserted; what is
   still pending is the actual L3 run (a nixos-VM test inside a job VM);
-- real PAT scopes for repo-scoped registration, and the documented-201
-  register status code (§1);
+- org token scopes for registration + orphan DELETE, and the read-only job
+  list token scope (PLAN §7 on-demand gates; documented-201 register status
+  code is a formality — any 2xx is accepted);
+- `one-job --handle` (`FetchSingleTask` RPC) on 15.0.14, jobs-list response
+  shape (`repo_id`/`handle`/`status` waiting for concurrency-held jobs,
+  `null` empty) and `GET /orgs/{org}/repos` pagination/fields (§1);
 - real `actions/cache` round trip + PR write isolation;
 - guest attic-branch `nix.conf` render with a real attic seed (unit-tested
   only; the e2e boots the mirror/upstream branch);

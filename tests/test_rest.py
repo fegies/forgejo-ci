@@ -218,6 +218,160 @@ class MockRestSuite(MockServerTest):
             "DELETE", f"{REGISTER_PATH}/{created['id'] + 9876}")
         self._assert_error_body(status, headers, raw, 404)
 
+    # -- jobs list (org-scoped, dispatcher input) ------------------------- #
+
+    JOBS_PATH = "/api/v1/orgs/fegies/actions/runners/jobs"
+    REPO_JOBS_PATH = "/api/v1/repos/fegies/projectMercury/actions/runners/jobs"
+    REPOS_PATH = "/api/v1/orgs/fegies/repos"
+
+    def _enqueue(self, payload):
+        return self.mock.send_json("POST", "/_inspect/jobs", payload)
+
+    def test_jobs_empty_is_null(self):
+        # Forgejo v15 returns `null` for an empty jobs list (not []).
+        status, headers, raw = self.mock.request("GET", self.JOBS_PATH)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(raw, b"null")
+        self.assertTrue(headers["content-type"].startswith("application/json"))
+        self.assertEqual(json.loads(raw), None)
+        # Filtered-to-empty behaves the same.
+        self._enqueue({"id": 1, "handle": "h1", "repo_id": 2,
+                       "runs_on": ["nixos-kvm"], "status": "waiting"})
+        status, _, raw = self.mock.request(
+            "GET", f"{self.JOBS_PATH}?labels=nixos-kvm,gpu")
+        self.assertEqual(raw, b"null", raw)
+
+    def test_jobs_list_and_label_filter_superset(self):
+        rows = [
+            {"id": 1, "handle": "h1", "repo_id": 2, "runs_on": ["nixos-kvm"],
+             "status": "waiting", "attempt": 1, "task_id": 7},
+            {"id": 2, "handle": "h2", "repo_id": 2, "runs_on": ["nixos-kvm", "gpu"],
+             "status": "waiting"},
+            {"id": 3, "handle": "h3", "repo_id": 1, "runs_on": ["gpu"],
+             "status": "running"},
+        ]
+        status, _, raw = self._enqueue(rows)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(len(json.loads(raw)), 3)
+        # Full row shape carries the dispatcher's fields.
+        all_rows = json.loads(raw)
+        self.assertEqual(set(all_rows[0]),
+                         {"id", "attempt", "handle", "repo_id", "runs_on",
+                          "status", "task_id"})
+        self.assertEqual(all_rows[1]["attempt"], 1)   # defaults filled
+        self.assertEqual(all_rows[1]["task_id"], 0)
+
+        # No labels param ⇒ all seeded rows, bare array.
+        status, _, raw = self.mock.request("GET", self.JOBS_PATH)
+        self.assertEqual(status, 200)
+        self.assertEqual([r["handle"] for r in json.loads(raw)], ["h1", "h2", "h3"])
+
+        # labels=nixos-kvm ⇒ rows whose runs_on is a superset (h1, h2; not h3).
+        status, _, raw = self.mock.request(
+            "GET", f"{self.JOBS_PATH}?labels=nixos-kvm")
+        self.assertEqual([r["handle"] for r in json.loads(raw)], ["h1", "h2"])
+
+        # labels=nixos-kvm,gpu ⇒ only the superset row h2.
+        status, _, raw = self.mock.request(
+            "GET", f"{self.JOBS_PATH}?labels=nixos-kvm,gpu")
+        self.assertEqual([r["handle"] for r in json.loads(raw)], ["h2"])
+
+        # :backend suffix is stripped on both sides for matching.
+        status, _, raw = self.mock.request(
+            "GET", f"{self.JOBS_PATH}?labels=nixos-kvm:host")
+        self.assertEqual([r["handle"] for r in json.loads(raw)], ["h1", "h2"])
+
+        # Repo-scoped alias serves the same list.
+        status, _, raw = self.mock.request(
+            "GET", f"{self.REPO_JOBS_PATH}?labels=gpu")
+        self.assertEqual([r["handle"] for r in json.loads(raw)], ["h2", "h3"])
+
+        # /_inspect/jobs snapshot returns the seeded rows.
+        status, _, raw = self.mock.request("GET", "/_inspect/jobs")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(raw)), 3)
+
+    def test_jobs_enqueue_validation_and_methods(self):
+        # Single-object body, list body and {"jobs": [...]} are all accepted.
+        status, _, raw = self._enqueue({"handle": "solo", "repo_id": 1,
+                                        "runs_on": [], "status": "waiting"})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(len(json.loads(raw)), 1)
+        status, _, raw = self._enqueue({"jobs": [{"handle": "a"}, {"handle": "b"}]})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(len(json.loads(raw)), 2)
+        # Generated handles when absent.
+        status, _, raw = self.mock.request("GET", "/_inspect/jobs")
+        handles = [r["handle"] for r in json.loads(raw)]
+        self.assertEqual(len(handles), 3)
+        self.assertTrue(all(handles))
+
+        status, headers, raw = self.mock.request("POST", self.JOBS_PATH)
+        self._assert_error_body(status, headers, raw, 405)
+        # send_json always serializes valid JSON; send a raw non-JSON body.
+        status, headers, raw = self.mock.request(
+            "POST", "/_inspect/jobs", body=b"not json",
+            headers={"Content-Type": "application/json"})
+        self._assert_error_body(status, headers, raw, 422)
+        status, _, raw = self.mock.send_json("POST", "/_inspect/jobs", 5)
+        self.assertEqual(status, 422, raw)
+
+        # Reset clears jobs too.
+        self.mock.reset()
+        status, _, raw = self.mock.request("GET", self.JOBS_PATH)
+        self.assertEqual(raw, b"null")
+
+    # -- org repos (repo map for the dispatcher) --------------------------- #
+
+    def test_org_repos_list_and_pagination(self):
+        status, _, raw = self.mock.request("GET", self.REPOS_PATH)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), [])
+
+        status, _, raw = self.mock.send_json("POST", "/_inspect/repos", [
+            {"id": 1, "name": "alpha"},
+            {"id": 2, "name": "projectMercury"},
+            {"id": 3, "name": "beta"},
+        ])
+        self.assertEqual(status, 200, raw)
+        status, headers, raw = self.mock.request(
+            "GET", f"{self.REPOS_PATH}?page=1&limit=50")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-total-count"], "3")
+        self.assertEqual(json.loads(raw),
+                         [{"id": 1, "name": "alpha"},
+                          {"id": 2, "name": "projectMercury"},
+                          {"id": 3, "name": "beta"}])
+        # Pagination: page 2 with limit 2 has the remaining entry + Link hdr.
+        status, headers, raw = self.mock.request(
+            "GET", f"{self.REPOS_PATH}?page=2&limit=2")
+        self.assertEqual(json.loads(raw), [{"id": 3, "name": "beta"}])
+        self.assertEqual(headers["x-total-count"], "3")
+        self.assertNotIn("link", headers)
+        status, headers, raw = self.mock.request(
+            "GET", f"{self.REPOS_PATH}?page=1&limit=1")
+        self.assertEqual(json.loads(raw), [{"id": 1, "name": "alpha"}])
+        self.assertIn('rel="next"', headers.get("link", ""))
+        # API traffic appears in /_inspect/requests like every non-inspect GET.
+        paths = [e["path"] for e in self.mock.logged()]
+        self.assertTrue(any(p.startswith(self.REPOS_PATH) for p in paths))
+
+        # POST replaces the map; validation rejects malformed rows.
+        status, _, raw = self.mock.send_json("POST", "/_inspect/repos",
+                                             {"repos": [{"id": 9, "name": "z"}]})
+        self.assertEqual(status, 200, raw)
+        status, _, raw = self.mock.request("GET", self.REPOS_PATH)
+        self.assertEqual(json.loads(raw), [{"id": 9, "name": "z"}])
+        status, _, raw = self.mock.send_json("POST", "/_inspect/repos",
+                                             [{"id": 1}])
+        self.assertEqual(status, 422, raw)
+        status, headers, raw = self.mock.request("POST", self.REPOS_PATH)
+        self._assert_error_body(status, headers, raw, 405)
+        # reset clears repos.
+        self.mock.reset()
+        status, _, raw = self.mock.request("GET", self.REPOS_PATH)
+        self.assertEqual(json.loads(raw), [])
+
     # -- runner connect-protocol ----------------------------------------- #
 
     def test_connect_protocol_answers_empty_proto(self):
@@ -305,6 +459,15 @@ class StatePersistenceTest(unittest.TestCase):
                 headers={"Authorization": "token persist-token"})
             self.assertEqual(status, 200, raw)
             payload = json.loads(raw)
+            # Jobs + repo map seed the state file too (dispatcher fixtures).
+            status, _, raw = server.send_json(
+                "POST", "/_inspect/jobs",
+                [{"id": 1, "handle": "h-persist", "repo_id": 2,
+                  "status": "waiting"}])
+            self.assertEqual(status, 200, raw)
+            status, _, raw = server.send_json(
+                "POST", "/_inspect/repos", [{"id": 2, "name": "projectMercury"}])
+            self.assertEqual(status, 200, raw)
         finally:
             server.stop()
 
@@ -315,6 +478,8 @@ class StatePersistenceTest(unittest.TestCase):
         self.assertEqual(len(persisted["runners"]), 1)
         self.assertEqual(persisted["next_id"], payload["id"] + 1)
         self.assertTrue(persisted["requests"])   # request log persisted too
+        self.assertEqual(len(persisted["jobs"]), 1)
+        self.assertEqual(persisted["repos"], [{"id": 2, "name": "projectMercury"}])
 
         resumed = MockForgejoServer(token="persist-token",
                                     state_file=state_file)
@@ -327,6 +492,14 @@ class StatePersistenceTest(unittest.TestCase):
             logged = resumed.logged()
             self.assertTrue(any(e["method"] == "POST" and
                                 e["path"] == REGISTER_PATH for e in logged))
+            # Jobs and repos resumed too.
+            status, _, raw = resumed.request(
+                "GET", "/api/v1/orgs/fegies/actions/runners/jobs")
+            self.assertEqual(status, 200)
+            self.assertEqual([r["handle"] for r in json.loads(raw)], ["h-persist"])
+            status, _, raw = resumed.request("GET", "/api/v1/orgs/fegies/repos")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw), [{"id": 2, "name": "projectMercury"}])
             # The id counter survived: the next registration continues
             # monotonically instead of reusing payload["id"].
             status, _, second_raw = resumed.send_json(

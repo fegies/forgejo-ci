@@ -6,13 +6,17 @@
 # Verifies the whole per-job pipeline of this repo under KVM in one
 # self-contained, non-interactive run:
 #
-#   mock Forgejo (tests/mock_forgejo.py)
-#     -> lib/fegies-ci-register.sh (seed + ledger)
-#        -> lib/fegies-ci-boot.sh (qcow2 overlay -> exec qemu-system-x86_64)
-#           -> NixOS ci-vm boots, fw_cfg seed -> forgejo-runner one-job
-#              --wait polls /api/actions/ on the mock
-#              -> ACPI powerdown via the qemu monitor   (graceful path)
-#              -> SIGTERM straight to qemu              (kill path, slot 2)
+#   mock Forgejo (tests/mock_forgejo.py: runners + jobs list + org repos)
+#     -> dispatch leg: waiting job row (handle, repo_id, runs_on) + repo map
+#        row asserted on the mock; per-run job dir + job.json materialised
+#     -> fegies-ci-run <repo>.<handle>  (Rust launcher, packages.fegies-ci-dispatch;
+#        replaces the deleted lib/fegies-ci-register.sh + fegies-ci-boot.sh)
+#        registers the ephemeral org runner fegies-ci-<repo>-<handle>, writes
+#        seed.json (incl. handle, 0600), creates raw sparse disks, execs qemu
+#           -> NixOS ci-vm boots from the seed -> forgejo-runner one-job
+#              --handle <h> --wait polls /api/actions/ on the mock
+#              -> ACPI powerdown via <jobdir>/monitor.sock   (graceful path)
+#              -> SIGTERM straight to qemu                    (kill path, job dir 2)
 #   plus forgejo-runner cache-server running host-side on 127.0.0.1
 #
 # The orchestration lives in tests/e2e_helpers.sh — SHARED by both modes, so
@@ -40,6 +44,10 @@
 #   FEGIES_E2E_RUNNER           forgejo-runner package dir (bin/forgejo-runner)
 #                               or the binary directly. Unset: built here
 #                               (packages.x86_64-linux.forgejo-runner).
+#   FEGIES_E2E_DISPATCH_BIN     fegies-ci-dispatch package dir (bin/fegies-ci-run
+#                               + bin/fegies-ci-dispatch) or the fegies-ci-run
+#                               binary directly. Unset: built here
+#                               (packages.x86_64-linux.fegies-ci-dispatch).
 #   FEGIES_E2E_WORKDIR          per-run scratch dir; default: fresh
 #                               /tmp/opencode/fegies-e2e.XXXXXX (removed
 #                               first if it already exists).
@@ -47,6 +55,8 @@
 #   FEGIES_E2E_MODE             auto (default) | direct | sandbox
 #   FEGIES_E2E_QEMU             qemu-system-x86_64 override (direct mode;
 #                               PATH-provided qemu is otherwise required).
+#                               Recorded as job.json's "qemu" field (the
+#                               launcher execs it).
 #   FEGIES_E2E_MOCK_PORT        pin the mock's port (default: pick free)
 #   FEGIES_E2E_CACHE_PORT       pin the cache server's port (default: free)
 #   FEGIES_E2E_CPUS, _MEMORY    VM resources (defaults 2 / 1536)
@@ -214,6 +224,27 @@ else
   RUNNER_PATH="$(readlink -f "$WORKDIR/runner")"
 fi
 
+# Per-job launcher + dispatcher package (fegies-ci-run / fegies-ci-dispatch).
+if [ -n "${FEGIES_E2E_DISPATCH_BIN:-}" ]; then
+  DISPATCH_PATH="$(as_store_path "$FEGIES_E2E_DISPATCH_BIN")"
+else
+  echo "[e2e] building launcher: packages.x86_64-linux.fegies-ci-dispatch"
+  if ! nix build --no-link --out-link "$WORKDIR/dispatch" \
+      "path:$FLAKE_SRC#packages.x86_64-linux.fegies-ci-dispatch" 2>"$NIX_BUILD_LOG"; then
+    tail -n 40 "$NIX_BUILD_LOG" >&2 || true
+    die "nix build of packages.x86_64-linux.fegies-ci-dispatch failed (log: $NIX_BUILD_LOG)"
+  fi
+  DISPATCH_PATH="$(readlink -f "$WORKDIR/dispatch")"
+fi
+# Accept either the package dir (bin/fegies-ci-run) or a direct binary path.
+if [ -d "$DISPATCH_PATH" ] && [ -x "$DISPATCH_PATH/bin/fegies-ci-run" ]; then
+  DISPATCH_BIN="$DISPATCH_PATH/bin/fegies-ci-run"
+elif [ -x "$DISPATCH_PATH" ]; then
+  DISPATCH_BIN="$DISPATCH_PATH"
+else
+  die "FEGIES_E2E_DISPATCH_BIN / built fegies-ci-dispatch package has no executable fegies-ci-run: $DISPATCH_PATH"
+fi
+
 # --------------------------------------------------------------------------- #
 # mode selection — can this process actually open /dev/kvm?
 # --------------------------------------------------------------------------- #
@@ -244,7 +275,6 @@ run_direct() {
   need_host_tool jq
   need_host_tool socat
   need_host_tool timeout
-  need_host_tool qemu-img
   if [ -n "${FEGIES_E2E_QEMU:-}" ]; then
     [ -x "$FEGIES_E2E_QEMU" ] || die "FEGIES_E2E_QEMU='$FEGIES_E2E_QEMU' is not an executable"
     export QEMU_BIN="$FEGIES_E2E_QEMU"
@@ -256,6 +286,7 @@ run_direct() {
   export FEGIES_LIB_DIR="$REPO_ROOT/lib"
   export FEGIES_IMAGE="$IMAGE_PATH"
   export FEGIES_E2E_RUNNER="$RUNNER_PATH"
+  export FEGIES_E2E_DISPATCH_BIN="$DISPATCH_BIN"
   export FEGIES_E2E_TIMEOUT_BOOT FEGIES_E2E_TIMEOUT_POLL FEGIES_E2E_TIMEOUT_SHUTDOWN
   export FEGIES_E2E_CPUS FEGIES_E2E_MEMORY FEGIES_E2E_SLOT2
   export FEGIES_E2E_MOCK_PORT="${FEGIES_E2E_MOCK_PORT:-}"
@@ -288,9 +319,14 @@ run_sandbox() {
   SANDBOX_INITRD="$(as_store_path "$(readlink -f "$IMAGE_PATH/initrd")")"
   SANDBOX_PARAMS="$(as_store_path "$(readlink -f "$IMAGE_PATH/kernel-params")")"
 
+  # Per-job launcher package (fegies-ci-run); full package dir so the launcher
+  # is on PATH with its closure.
+  SANDBOX_DISPATCH="$(as_store_path "$DISPATCH_PATH")"
+
   # Knobs must reach the build: values arrive through `builtins.getEnv` at
   # eval time (hence --impure below).
   export FEGIES_E2E_SBX_RUNNER="$SANDBOX_RUNNER"
+  export FEGIES_E2E_SBX_DISPATCH="$SANDBOX_DISPATCH"
   export FEGIES_E2E_SBX_SQUASHFS="$SANDBOX_SQUASHFS"
   export FEGIES_E2E_SBX_KERNEL="$SANDBOX_KERNEL"
   export FEGIES_E2E_SBX_INITRD="$SANDBOX_INITRD"
@@ -325,6 +361,8 @@ run_sandbox() {
         pkgs.coreutils pkgs.forgejo-runner
         # offline fallback journal decode from the nix-upper snapshot
         pkgs.e2fsprogs pkgs.systemd
+        # the launcher (fegies-ci-run) is an explicit derivation input: the
+        # launcherPkg attr below, wired via FEGIES_E2E_DISPATCH_BIN
       ];
       # the copied sources (PATH attrs -> store-path env vars below)
       inherit srcTests srcLib;
@@ -334,6 +372,7 @@ run_sandbox() {
       init = /. + (builtins.getEnv "FEGIES_E2E_SBX_INITRD");
       params = /. + (builtins.getEnv "FEGIES_E2E_SBX_PARAMS");
       runner = /. + (builtins.getEnv "FEGIES_E2E_SBX_RUNNER");
+      launcherPkg = /. + (builtins.getEnv "FEGIES_E2E_SBX_DISPATCH");
       knobBoot = builtins.getEnv "FEGIES_E2E_TIMEOUT_BOOT";
       knobPoll = builtins.getEnv "FEGIES_E2E_TIMEOUT_POLL";
       knobShutdown = builtins.getEnv "FEGIES_E2E_TIMEOUT_SHUTDOWN";
@@ -360,6 +399,8 @@ run_sandbox() {
       export FEGIES_IMAGE="\$PWD/farm"
       # runner: package dir (bin/forgejo-runner wins) or direct binary
       export FEGIES_E2E_RUNNER="\$runner"
+      # launcher: fegies-ci-dispatch package dir (bin/fegies-ci-run)
+      export FEGIES_E2E_DISPATCH_BIN="\$launcherPkg"
       if [ -n "\${qemuPath:-}" ]; then export QEMU_BIN="\$qemuPath"; fi
       export FEGIES_E2E_TIMEOUT_BOOT="\$knobBoot"
       export FEGIES_E2E_TIMEOUT_POLL="\$knobPoll"

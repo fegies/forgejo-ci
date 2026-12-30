@@ -1,0 +1,422 @@
+use fegies_ci_dispatch::dispatch::write_runner_id;
+use fegies_ci_dispatch::*;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::thread;
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("fegies-ci-test-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+const FIXTURE_JOB: &str = r#"{
+  "repo": "projectMercury",
+  "handle": "9d52c7d8-aebe-426b-b015-dd453aacaada",
+  "runnerName": "fegies-ci-projectMercury-9d52c7d8-aebe-426b-b015-dd453aacaada",
+  "forgejoUrl": "https://gitea.example.test",
+  "org": "fegies",
+  "credentials": {"runnerToken": "runner-token", "cacheSecret": "cache-secret"},
+  "cacheUrl": "http://10.0.2.2:4127/",
+  "image": {
+    "squashfs": "/nix/store/aaa-system.squashfs",
+    "kernel": "/nix/store/bbb-kernel/bzImage",
+    "initrd": "/nix/store/ccc-initrd/initrd",
+    "kernelParams": "/nix/store/ddd-kernel-params"
+  },
+  "cpuModel": "host",
+  "cpus": 4,
+  "memory": 2048,
+  "nixUpperDiskSize": "40G",
+  "tmpDiskSize": "16G",
+  "repoDiskSize": "8G",
+  "qemu": "qemu-system-x86_64",
+  "attic": {
+    "serverUrl": "http://10.0.2.2:4130",
+    "cache": "projectMercury",
+    "keyFile": "/var/lib/fegies-attic/cache-keys",
+    "adm": "atticd-atticadm",
+    "validity": "9h"
+  }
+}"#;
+
+#[test]
+fn job_json_parses_and_defaults() {
+    let cfg: JobConfig = serde_json::from_str(FIXTURE_JOB).unwrap();
+    assert_eq!(cfg.repo, "projectMercury");
+    assert_eq!(cfg.handle, "9d52c7d8-aebe-426b-b015-dd453aacaada");
+    assert_eq!(cfg.org, "fegies");
+    assert_eq!(cfg.credentials.runner_token, "runner-token");
+    assert_eq!(cfg.credentials.cache_secret, "cache-secret");
+    assert_eq!(cfg.cache_url, "http://10.0.2.2:4127/");
+    assert_eq!(cfg.cpus, 4);
+    assert_eq!(cfg.memory, 2048);
+    assert_eq!(cfg.qemu, "qemu-system-x86_64");
+    assert_eq!(cfg.attic.as_ref().unwrap().validity, "9h");
+
+    // Minimal job.json: defaults apply.
+    let minimal = r#"{
+      "repo": "r", "handle": "h1", "forgejoUrl": "https://x",
+      "image": {"squashfs": "/s", "kernel": "/k", "initrd": "/i", "kernelParams": "/p"}
+    }"#;
+    let m: JobConfig = serde_json::from_str(minimal).unwrap();
+    assert_eq!(m.org, "fegies");
+    assert_eq!(m.credentials.runner_token, "runner-token");
+    assert_eq!(m.credentials.cache_secret, "cache-secret");
+    assert_eq!(m.cache_url, "http://10.0.2.2:4127/");
+    assert_eq!(m.cpu_model, "host");
+    assert_eq!(m.cpus, 4);
+    assert_eq!(m.memory, 2048);
+    assert_eq!(m.nix_upper_disk_size, "40G");
+    assert_eq!(m.tmp_disk_size, "16G");
+    assert_eq!(m.repo_disk_size, "8G");
+    assert_eq!(m.qemu, "qemu-system-x86_64");
+    assert!(m.attic.is_none());
+    assert_eq!(m.runner_name(), "fegies-ci-r-h1");
+    assert_eq!(m.image.kernel_params, PathBuf::from("/p"));
+}
+
+#[test]
+fn attic_config_defaults_and_url() {
+    let j = r#"{ "repo": "abc", "handle": "h", "forgejoUrl": "https://x",
+      "image": {"squashfs": "/s", "kernel": "/k", "initrd": "/i", "kernelParams": "/p"},
+      "attic": {"serverUrl": "http://10.0.2.2:4130/"} }"#;
+    let c: JobConfig = serde_json::from_str(j).unwrap();
+    let a = c.attic.unwrap();
+    assert_eq!(a.cache_name("abc"), "abc");
+    assert_eq!(a.nix_cache_url("abc"), "http://10.0.2.2:4130/abc");
+    assert_eq!(a.validity, "9h");
+    assert_eq!(a.adm, "atticd-atticadm");
+    assert_eq!(a.key_file, PathBuf::from("/var/lib/fegies-attic/cache-keys"));
+}
+
+#[test]
+fn parse_size_works() {
+    assert_eq!(parse_size("40G").unwrap(), 40 * 1024u64.pow(3));
+    assert_eq!(parse_size("16G").unwrap(), 16 * 1024u64.pow(3));
+    assert_eq!(parse_size("8G").unwrap(), 8 * 1024u64.pow(3));
+    assert_eq!(parse_size("512K").unwrap(), 512 * 1024);
+    assert_eq!(parse_size("1M").unwrap(), 1024 * 1024);
+    assert_eq!(parse_size("2T").unwrap(), 2 * 1024u64.pow(4));
+    assert_eq!(parse_size("123").unwrap(), 123);
+    assert_eq!(parse_size("64g").unwrap(), 64 * 1024u64.pow(3));
+    assert!(parse_size("").is_err());
+    assert!(parse_size("12GB").is_err());
+    assert!(parse_size("-1G").is_err());
+    assert!(parse_size("abc").is_err());
+}
+
+#[test]
+fn instance_validation() {
+    let i = Instance::parse("projectMercury.9d52c7d8-aebe-426b-b015-dd453aacaada").unwrap();
+    assert_eq!(i.repo, "projectMercury");
+    assert_eq!(i.handle, "9d52c7d8-aebe-426b-b015-dd453aacaada");
+    Instance::parse("repo_1.abc-DEF_123").unwrap();
+    assert!(Instance::parse("nodot").is_err());
+    assert!(Instance::parse("a.b.c").is_err());
+    assert!(Instance::parse(".abc").is_err());
+    assert!(Instance::parse("repo.").is_err());
+    assert!(Instance::parse("bad repo.abc").is_err());
+    assert!(Instance::parse("repo.has/slash").is_err());
+}
+
+#[test]
+fn job_json_consistency_checked() {
+    let dir = tmpdir("consistency");
+    std::fs::write(dir.join("job.json"), FIXTURE_JOB).unwrap();
+    let good = Instance::parse("projectMercury.9d52c7d8-aebe-426b-b015-dd453aacaada").unwrap();
+    load_job(&dir, &good).unwrap();
+    let bad_repo = Instance::parse("other.9d52c7d8-aebe-426b-b015-dd453aacaada").unwrap();
+    assert!(load_job(&dir, &bad_repo).is_err());
+    let bad_handle = Instance::parse("projectMercury.zzz").unwrap();
+    assert!(load_job(&dir, &bad_handle).is_err());
+}
+
+#[test]
+fn argv_matches_boot_script_fixture() {
+    let dir = tmpdir("argv");
+    let instance = "projectMercury.9d52c7d8-aebe-426b-b015-dd453aacaada";
+    let jobdir = job_dir(&dir, instance);
+    std::fs::create_dir_all(&jobdir).unwrap();
+    let kp = std::env::temp_dir().join(format!("fegies-ci-test-kp-{}", std::process::id()));
+    std::fs::write(&kp, "console=ttyS0 init=/nix/store/xxx/init\n").unwrap();
+    let job = FIXTURE_JOB.replace(
+        "/nix/store/ddd-kernel-params",
+        &kp.display().to_string(),
+    );
+    std::fs::write(jobdir.join("job.json"), job).unwrap();
+    let inst = Instance::parse(instance).unwrap();
+    let cfg = load_job(&jobdir, &inst).unwrap();
+    let argv = qemu_argv(&cfg, instance, &jobdir).unwrap();
+    let jd = jobdir.display();
+    let expected: Vec<String> = vec![
+        "qemu-system-x86_64",
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "4",
+        "-m", "2048",
+        "-name", "fegies-ci-projectMercury.9d52c7d8-aebe-426b-b015-dd453aacaada",
+        "-kernel", "/nix/store/bbb-kernel/bzImage",
+        "-initrd", "/nix/store/ccc-initrd/initrd",
+        "-append", "console=ttyS0 init=/nix/store/xxx/init",
+        "-drive", "file=/nix/store/aaa-system.squashfs,if=none,read-only=on,format=raw,id=sqfs-lower",
+        "-device", "virtio-blk-pci,drive=sqfs-lower,serial=fegies-store",
+        "-drive", &format!("file={jd}/upper.raw,if=none,format=raw,id=disk-upper"),
+        "-device", "virtio-blk-pci,drive=disk-upper,serial=fegies-upper",
+        "-drive", &format!("file={jd}/tmp.raw,if=none,format=raw,id=disk-tmp"),
+        "-device", "virtio-blk-pci,drive=disk-tmp,serial=fegies-tmp",
+        "-drive", &format!("file={jd}/repo.raw,if=none,format=raw,id=disk-repo"),
+        "-device", "virtio-blk-pci,drive=disk-repo,serial=fegies-repo",
+        "-nic", "user,model=virtio-net-pci",
+        "-fw_cfg", &format!("name=opt/org.fegies/ci-seed,file={jd}/seed.json"),
+        "-nographic",
+        "-device", "virtio-serial-pci",
+        "-chardev", &format!("socket,id=fegies-ga,server=on,wait=off,path={jd}/ga.sock"),
+        "-device", "virtserialport,chardev=fegies-ga,name=org.qemu.guest_agent.0",
+        "-monitor", &format!("unix:{jd}/monitor.sock,server=on,wait=off"),
+    ].into_iter().map(String::from).collect();
+    assert_eq!(argv, expected);
+    // No qcow2 / discard options in raw drives.
+    let joined = argv.join(" ");
+    assert!(!joined.contains("qcow2"));
+    assert!(!joined.contains("discard"));
+    let _ = std::fs::remove_file(&kp);
+}
+
+#[test]
+fn seed_all_or_nothing_attic() {
+    let cfg: JobConfig = serde_json::from_str(FIXTURE_JOB).unwrap();
+    let none = build_seed(&cfg, "u", "t", "sec", None);
+    let v = serde_json::to_value(&none).unwrap();
+    assert_eq!(v["forgejo_url"], "https://gitea.example.test");
+    assert_eq!(v["handle"], "9d52c7d8-aebe-426b-b015-dd453aacaada");
+    assert!(v.get("nix_cache_url").is_none());
+
+    let some = build_seed(
+        &cfg, "u", "t", "sec",
+        Some(AtticSeed {
+            url: "http://10.0.2.2:4130/projectMercury".into(),
+            token: "atk".into(),
+            name: "projectMercury".into(),
+            public_key: "pk".into(),
+        }),
+    );
+    let v = serde_json::to_value(&some).unwrap();
+    assert_eq!(v["nix_cache_url"], "http://10.0.2.2:4130/projectMercury");
+    assert_eq!(v["nix_cache_token"], "atk");
+    assert_eq!(v["nix_cache_name"], "projectMercury");
+    assert_eq!(v["nix_cache_public_key"], "pk");
+
+    // Empty token or empty pk ⇒ no attic fields at all.
+    for (tok, pk) in [("", "pk"), ("atk", "")] {
+        let s = build_seed(&cfg, "u", "t", "sec", Some(AtticSeed {
+            url: "u".into(), token: tok.into(), name: "n".into(), public_key: pk.into(),
+        }));
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("nix_cache_url").is_none());
+        assert!(v.get("nix_cache_token").is_none());
+        assert!(v.get("nix_cache_public_key").is_none());
+    }
+}
+
+#[test]
+fn seed_forgejo_url_guest_override_and_default() {
+    // Without an override the seed carries the host-view forgejoUrl (default).
+    let cfg: JobConfig = serde_json::from_str(FIXTURE_JOB).unwrap();
+    assert!(cfg.forgejo_guest_url.is_none());
+    assert_eq!(cfg.seed_forgejo_url(), "https://gitea.example.test");
+    let seed = build_seed(&cfg, "u", "t", "sec", None);
+    assert_eq!(seed.forgejo_url, "https://gitea.example.test");
+
+    // An explicit forgejoGuestUrl overrides ONLY the seed; forgejo_url (host API
+    // view used for registration) stays unchanged. Empty string also falls back.
+    let mut cfg2: JobConfig = serde_json::from_str(FIXTURE_JOB).unwrap();
+    cfg2.forgejo_url = "http://127.0.0.1:18080".into();
+    cfg2.forgejo_guest_url = Some("http://10.0.2.2:18080".into());
+    assert_eq!(cfg2.seed_forgejo_url(), "http://10.0.2.2:18080");
+    let seed2 = build_seed(&cfg2, "u", "t", "sec", None);
+    assert_eq!(seed2.forgejo_url, "http://10.0.2.2:18080");
+    assert_eq!(cfg2.forgejo_url, "http://127.0.0.1:18080");
+
+    let mut cfg3 = cfg2.clone();
+    cfg3.forgejo_guest_url = Some(String::new());
+    assert_eq!(cfg3.seed_forgejo_url(), "http://127.0.0.1:18080");
+
+    // camelCase JSON key round-trips (serde rename_all).
+    let raw = r#"{"repo":"r","handle":"h","forgejoUrl":"http://host","forgejoGuestUrl":"http://guest",
+      "image":{"squashfs":"/s","kernel":"/k","initrd":"/i","kernelParams":"/p"}}"#;
+    let parsed: JobConfig = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed.seed_forgejo_url(), "http://guest");
+    let out = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(out["forgejoGuestUrl"], "http://guest");
+    assert_eq!(out["forgejoUrl"], "http://host");
+}
+
+#[test]
+fn public_key_lookup_ndjson() {
+    let f = concat!(
+        r#"{"cache":"other","public_key":"pk-other"}"#, "\n",
+        r#"{"cache":"abc","public_key":"pk-abc"}"#, "\n",
+        r#"{"cache":"abc","public_key":"pk-abc-2"}"#, "\n",
+        r#"{"cache":"empty","public_key":""}"#, "\n",
+        "not json\n",
+    );
+    assert_eq!(lookup_public_key(f, "abc").as_deref(), Some("pk-abc"));
+    assert_eq!(lookup_public_key(f, "other").as_deref(), Some("pk-other"));
+    assert_eq!(lookup_public_key(f, "empty"), None);
+    assert_eq!(lookup_public_key(f, "missing"), None);
+}
+
+fn mock_server(status: &'static str, body: &'static str, seen: std::sync::Arc<std::sync::Mutex<String>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap();
+        *seen.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn register_runner_against_mock() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let base = mock_server("201 Created", r#"{"id":7,"uuid":"u-1","token":"tok-1"}"#, seen.clone());
+    let job = FIXTURE_JOB.replace("https://gitea.example.test", &base);
+    let cfg: JobConfig = serde_json::from_str(&job).unwrap();
+    let http = reqwest::Client::new();
+    let reg = register_runner(&http, &cfg, "ORGTOKEN").await.unwrap();
+    assert_eq!(reg.uuid, "u-1");
+    assert_eq!(reg.token, "tok-1");
+    assert_eq!(reg.id, serde_json::json!(7));
+    let req = seen.lock().unwrap().clone();
+    assert!(req.starts_with("POST /api/v1/orgs/fegies/actions/runners HTTP/1.1"), "req: {req}");
+    assert!(req.contains("authorization: token ORGTOKEN") || req.contains("Authorization: token ORGTOKEN"), "req: {req}");
+    assert!(req.contains(r#""ephemeral":true"#));
+    assert!(req.contains(r#""name":"fegies-ci-projectMercury-9d52c7d8-aebe-426b-b015-dd453aacaada""#));
+    assert!(req.contains(r#""description":"fegies-ci per-job VM (ephemeral)""#));
+
+    // The launcher must record the registered runner id in the job dir.
+    let dir = tmpdir("runner-id");
+    write_runner_id(&dir, &reg.id).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("runner.id")).unwrap(), "7\n");
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(dir.join("runner.id")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn write_runner_id_rejects_non_numeric() {
+    let dir = tmpdir("runner-id-bad");
+    assert!(write_runner_id(&dir, &serde_json::json!(null)).is_err());
+    assert!(write_runner_id(&dir, &serde_json::json!("")).is_err());
+    // String IDs are normalized as-is.
+    write_runner_id(&dir, &serde_json::json!("42")).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("runner.id")).unwrap(), "42\n");
+}
+
+#[tokio::test]
+async fn register_runner_rejects_non_2xx_and_bad_body() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let base = mock_server("403 Forbidden", r#"{"message":"denied"}"#, seen.clone());
+    let job = FIXTURE_JOB.replace("https://gitea.example.test", &base);
+    let cfg: JobConfig = serde_json::from_str(&job).unwrap();
+    let http = reqwest::Client::new();
+    let err = register_runner(&http, &cfg, "ORGTOKEN").await.unwrap_err();
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+
+    let seen2 = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let base2 = mock_server("200 OK", r#"{"id":1,"uuid":"u"}"#, seen2.clone());
+    let job2 = FIXTURE_JOB.replace("https://gitea.example.test", &base2);
+    let cfg2: JobConfig = serde_json::from_str(&job2).unwrap();
+    let err = register_runner(&http, &cfg2, "T").await.unwrap_err();
+    assert!(err.to_string().contains(".token missing"), "{err}");
+}
+
+#[test]
+fn create_raw_disk_sparse_and_replaces() {
+    let dir = tmpdir("disks");
+    let p = dir.join("upper.raw");
+    std::fs::write(&p, b"old contents").unwrap();
+    create_raw_disk(&p, 1024 * 1024).unwrap();
+    let meta = std::fs::metadata(&p).unwrap();
+    assert_eq!(meta.len(), 1024 * 1024);
+    use std::os::unix::fs::MetadataExt;
+    let blocks = meta.blocks();
+    assert!(blocks * 512 < 1024 * 1024, "file should be sparse (blocks={blocks})");
+}
+
+#[test]
+fn write_seed_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmpdir("seed");
+    let cfg: JobConfig = serde_json::from_str(FIXTURE_JOB).unwrap();
+    let seed = build_seed(&cfg, "u", "t", "sec\nraw", None);
+    write_seed(&dir, &seed).unwrap();
+    let meta = std::fs::metadata(dir.join("seed.json")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(dir.join("seed.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["cache_secret"], "sec\nraw");
+    assert_eq!(v["uuid"], "u");
+    assert_eq!(v["token"], "t");
+}
+
+#[test]
+fn credentials_trimmed_and_raw() {
+    let dir = tmpdir("creds");
+    std::fs::write(dir.join("runner-token"), "  tok-1\n").unwrap();
+    std::fs::write(dir.join("cache-secret"), "secret\n").unwrap();
+    assert_eq!(read_credential_trimmed(&dir, "runner-token").unwrap(), "tok-1");
+    assert_eq!(read_credential_raw(&dir, "cache-secret").unwrap(), "secret\n");
+    std::fs::write(dir.join("empty"), " \n\t").unwrap();
+    assert!(read_credential_trimmed(&dir, "empty").is_err());
+    assert!(read_credential_trimmed(&dir, "missing").is_err());
+}
+
+#[test]
+fn print_argv_mode_does_not_touch_state() {
+    let bin = env!("CARGO_BIN_EXE_fegies-ci-run");
+    let state = tmpdir("printargv-state");
+    let instance = "projectMercury.9d52c7d8-aebe-426b-b015-dd453aacaada";
+    let jobdir = job_dir(&state, instance);
+    std::fs::create_dir_all(&jobdir).unwrap();
+    let kp = std::env::temp_dir().join(format!("fegies-ci-test-kp2-{}", std::process::id()));
+    std::fs::write(&kp, "console=ttyS0\n").unwrap();
+    // Image artifacts must exist; point them at temp files.
+    let sq = state.join("system.squashfs");
+    let ke = state.join("bzImage");
+    let ir = state.join("initrd");
+    for p in [&sq, &ke, &ir] { std::fs::write(p, b"x").unwrap(); }
+    let job = FIXTURE_JOB
+        .replace("/nix/store/ddd-kernel-params", &kp.display().to_string())
+        .replace("/nix/store/aaa-system.squashfs", &sq.display().to_string())
+        .replace("/nix/store/bbb-kernel/bzImage", &ke.display().to_string())
+        .replace("/nix/store/ccc-initrd/initrd", &ir.display().to_string());
+    std::fs::write(jobdir.join("job.json"), job).unwrap();
+    let out = std::process::Command::new(bin)
+        .env("FEGIES_STATEDIR", &state)
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .args(["--print-argv", instance])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect();
+    assert_eq!(lines[0], "qemu-system-x86_64");
+    assert!(lines.contains(&format!("name=opt/org.fegies/ci-seed,file={}", jobdir.join("seed.json").display())));
+    assert!(lines.iter().any(|l| l == &format!("unix:{},server=on,wait=off", jobdir.join("monitor.sock").display())));
+    // No side effects: no seed.json, no disks.
+    assert!(!jobdir.join("seed.json").exists());
+    assert!(!jobdir.join("upper.raw").exists());
+    assert!(!jobdir.join("tmp.raw").exists());
+    assert!(!jobdir.join("repo.raw").exists());
+    let _ = std::fs::remove_file(&kp);
+}

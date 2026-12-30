@@ -21,9 +21,10 @@
 # config cannot reach and hands the operator the hypercall reload remedy.
 #
 # The check unit stands ALONE as a host guarantee (this module works with
-# pool.enable = false). The pool slot dependency (before/requires on
-# fegies-ci-pool@) lives in modules/pool.nix, gated on BOTH
-# fegies.ci.nestedKvm.enable && fegies.ci.pool.enable.
+# pool.enable = false). The pool dependencies (after/requires on the
+# fegies-ci-pool@ template and the fegies-ci-pool-dispatch service) live in
+# modules/pool.nix, gated on BOTH fegies.ci.nestedKvm.enable &&
+# fegies.ci.pool.enable.
 {
   config,
   lib,

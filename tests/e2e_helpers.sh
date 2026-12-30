@@ -4,11 +4,18 @@
 # Sources of truth exercised by this harness, in one run:
 #
 #   tests/mock_forgejo.py        stdlib mock of the Forgejo v15 Actions API
-#   lib/fegies-ci-register.sh    POST /orgs/{org}/actions/runners -> seed JSON
-#   lib/fegies-ci-boot.sh        per-job disks + exec qemu-system-x86_64
-#                                (-kernel/-initrd/-append direct boot,
-#                                -nographic serial, fw_cfg seed, monitor and
-#                                guest-agent chardev sockets)
+#                                (runners + jobs list + org repos + /_inspect/*)
+#   fegies-ci-run                per-job launcher binary (lib/fegies-ci-dispatch,
+#                                replacing the deleted register.sh + boot.sh):
+#                                reads the job dir's job.json -> POST
+#                                /orgs/{org}/actions/runners (ephemeral org
+#                                runner) -> writes seed.json (0600, incl. the
+#                                job handle) -> creates sparse raw disks ->
+#                                execs qemu-system-x86_64 (direct kernel boot,
+#                                seed, monitor + guest-agent sockets in the
+#                                job dir) — QEMU replaces the launcher process
+#                                (systemd template unit semantics), so the
+#                                tracked qemu pid IS the launcher pid.
 #   FEGIES_IMAGE                 the built NixOS runner image (direct-kernel
 #                                linkFarm: system.squashfs/kernel/initrd/
 #                                kernel-params — the guest has NO boot disk)
@@ -17,27 +24,50 @@
 #                                rendered inside the VM from the fw_cfg seed
 #
 # Scenario (see tests/run-e2e.sh for knobs and execution modes):
-#   1. register slot 1 against the mock; assert seed JSON, ledger, registry
-#   2. boot the VM; assert boot completion: ideally
+#   1. dispatch leg (mock): enqueue repo row + waiting job row for the first
+#      instance (<repo>.<handle>, with a handle); assert the mock's jobs list
+#      label filter returns the row and the repo map serves the repo. Then
+#      materialise the per-run job dir the dispatcher would write:
+#      <statedir>/jobs/<repo>.<handle>/job.json (fixture: repo, handle,
+#      runnerName fegies-ci-<repo>-<handle>, host forgejoUrl + guest-view
+#      forgejoGuestUrl, org, credential *names*, cacheUrl, image paths, raw
+#      disk sizes, qemu path, attic null) and invoke `fegies-ci-run <instance>`
+#      with FEGIES_STATEDIR + CREDENTIALS_DIRECTORY set (the launcher
+#      registers the ephemeral ORG-scoped runner, writes seed.json with the
+#      handle, creates upper/tmp/repo.raw and execs qemu)
+#   2. assert the seed JSON written by the launcher (uuid/token non-empty,
+#      cache_url = guest slirp view, forgejo_url = guest view via
+#      forgejoGuestUrl, cache_secret 64 hex, handle = instance handle, chmod
+#      600), the runner.id pid record, the mock registry (one ephemeral runner
+#      named fegies-ci-<repo>-<handle>, org-scoped registration) and the
+#      raw sparse disks (sizes, not qcow2). No ledger anymore (removed with
+#      prune/register).
+#   3. boot the VM; assert boot completion: ideally
 #      "Reached target Multi-User System", else the equivalent
 #      "Reached target Network" + "Reached target Login Prompts" pair (the
 #      wanted-by-multi-user polling unit blocks target completion, and the
 #      kernel console rate limiter suppresses later unit messages on the
 #      serial console; see boot_marker_state below and the report)
-#   3. assert the guest agent chardev socket exists on the host side
+#      assert the guest agent chardev socket exists under the job dir
 #   4. assert the runner polls /api/actions/ on the mock (>= 3 POSTs), then
 #      again after a 7 s sampling window (>= 2 MORE POSTs): repeated
 #      FetchTask against the empty-proto stub proves
-#      seed -> fw_cfg -> config render -> slirp networking -> connect
+#      seed(handle) -> fw_cfg -> config render -> slirp networking -> connect
 #      protocol, end to end
 #   5. assert serial log AND the guest's own journal (read through the qemu
-#      guest agent) are free of the known-fatal cache and one-job strings
-#   6. graceful path: qemu monitor `system_powerdown` -> qemu exits 0 within
-#      the shutdown budget; serial shows systemd shutdown traces, no panic
-#   7. kill path: SECOND register+boot cycle (slot 2); after marker (a) only,
-#      SIGTERM qemu and assert the process is gone within 10 s
-#      (the host-side pool unit kills qemu with SIGTERM on RuntimeMaxSec /
-#      unit stop — accepted ephemeral trade-off, see modules/pool.nix)
+#      guest agent) are free of the known-fatal cache and one-job strings.
+#      Also assert the handle reached the guest: the serial/journal evidence
+#      is the seed's `handle` (written by the launcher, read by the runner's
+#      handle-aware `one-job --handle <h> --wait` command — the guest journal
+#      carries the `fegies-ci: seed handle=<h>` ExecStartPre marker)
+#   6. graceful path: qemu monitor `system_powerdown` on <jobdir>/monitor.sock
+#      -> qemu exits 0 within the shutdown budget; serial shows systemd
+#      shutdown traces, no panic
+#   7. kill path: SECOND job-dir + fegies-ci-run cycle (different handle);
+#      after marker (a) only, SIGTERM qemu and assert the process is gone
+#      within 10 s (the host-side pool unit kills qemu with SIGTERM on
+#      RuntimeMaxSec / unit stop — accepted ephemeral trade-off, see
+#      modules/pool.nix)
 #   8. SIGTERM the mock and require clean exit 0
 #
 # Documented limitations (on purpose):
@@ -45,13 +75,15 @@
 #     initializes on the first real job, and the runner receives no task
 #     here. The cache server's own health (loopback bind line) is asserted
 #     instead.
-#   * The seed's forgejo_url is rewritten from the host view
-#     (http://127.0.0.1:<mock-port>) to qemu's slirp alias for the host
-#     (http://10.0.2.2:<mock-port>) before boot. Production needs no rewrite
-#     (same public URL on both sides). uuid/token/cache_url/cache_secret —
-#     everything lib/fegies-ci-register.sh derived — are asserted untouched
-#     and passed through verbatim; only the host portion of forgejo_url
-#     adapts to the host/guest address split of this environment.
+#   * Host/guest Forgejo URL split: the mock listens on host loopback
+#     (http://127.0.0.1:<mock-port>) while the guest reaches the host through
+#     qemu's slirp alias (http://10.0.2.2:<mock-port>). job.json carries the
+#     host-view `forgejoUrl` (launcher registration) and the guest-view
+#     `forgejoGuestUrl` (seed's forgejo_url; production leaves it unset — one
+#     public URL serves both sides). The launcher writes the seed itself, so
+#     no harness-side seed rewrite happens anymore; only the guest portion
+#     adapts to the split. uuid/token/cache_url/cache_secret are asserted
+#     verbatim.
 #
 # Two execution modes share THIS file and thus the same assertions:
 #   direct  — tests/run-e2e.sh sources this file and calls `e2e_main`;
@@ -89,8 +121,10 @@ E2E_SELF_DIR="$(cd "$(dirname "$E2E_SELF")" && pwd)"
 TESTS_DIR="${FEGIES_TESTS_DIR:-$E2E_SELF_DIR}"
 LIB_DIR="${FEGIES_LIB_DIR:-$(cd "$E2E_SELF_DIR/.." && pwd)/lib}"
 MOCK_PY="$TESTS_DIR/mock_forgejo.py"
-REGISTER_SH="$LIB_DIR/fegies-ci-register.sh"
-BOOT_SH="$LIB_DIR/fegies-ci-boot.sh"
+# Per-job launcher (Rust crate lib/fegies-ci-dispatch). Resolved from
+# FEGIES_E2E_DISPATCH_BIN (binary or package dir with bin/fegies-ci-run) or
+# PATH (run-e2e.sh / sandbox mode build and export the package).
+LAUNCHER_BIN=""
 
 # --------------------------------------------------------------------------- #
 # knobs (documented in tests/run-e2e.sh)
@@ -108,7 +142,6 @@ FEGIES_E2E_ARTIFACTS="${FEGIES_E2E_ARTIFACTS:?FEGIES_E2E_ARTIFACTS must point at
 E2E_TMP="${E2E_TMP:?E2E_TMP must point at a writable scratch dir (inside the sandbox when applicable)}"
 FEGIES_IMAGE="${FEGIES_IMAGE:?FEGIES_IMAGE must be the ci-vm package dir (system.squashfs/kernel/initrd/kernel-params)}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
-QEMU_IMG_BIN="${QEMU_IMG_BIN:-qemu-img}"
 
 # state shared between orchestration steps
 RUNNER_BIN=""
@@ -121,6 +154,10 @@ declare -A E2E_STRIPPED=()
 E2E_HOST_FORGEJO_URL=""
 E2E_GUEST_FORGEJO_URL=""
 E2E_GUEST_CACHE_URL=""
+E2E_STATEDIR="$E2E_TMP/statedir"      # launcher job dirs: $E2E_STATEDIR/jobs/<instance>/
+E2E_CREDS="$E2E_TMP/credentials"      # $CREDENTIALS_DIRECTORY analogue (name files)
+E2E_INSTANCE=""                       # current cycle instance <repo>.<handle>
+E2E_JOBDIR=""                         # current cycle job dir
 E2E_T0=$SECONDS               # bash builtin: monotonic seconds
 E2E_T_BOOT=0
 E2E_T_POLL=0
@@ -320,57 +357,172 @@ PY
 
 
 # --------------------------------------------------------------------------- #
-# register + boot cycles (one per slot)
+# dispatch leg + per-job launcher cycles (one job dir per cycle)
+#
+# The host-side pipeline now is: dispatcher sees a waiting job row (org jobs
+# list) + repo map row -> writes <statedir>/jobs/<repo>.<handle>/job.json and
+# starts fegies-ci-pool@<repo>.<handle>.service -> ExecStart fegies-ci-run %i.
+# systemd is not available in this harness, so the helpers materialise the
+# job dir/job.json the dispatcher would write and invoke `fegies-ci-run
+# <repo>.<handle>` directly (the systemd template's ExecStart); fegies-ci-run
+# registers the ephemeral org runner, writes seed.json (incl. handle), makes
+# the sparse raw disks and execs QEMU (replacing itself — the tracked pid IS
+# qemu).
 # --------------------------------------------------------------------------- #
 
-cycle_register() {  # cycle_register <slot>
-  FEGIES_FORGEJO_URL="$E2E_HOST_FORGEJO_URL" \
-  FEGIES_ORG=fegies FEGIES_SLOT="$1" \
-  FEGIES_RUNNER_TOKEN_FILE="$E2E_TMP/runner-token" \
-  FEGIES_CACHE_SECRET_FILE="$E2E_TMP/cache-secret" \
-  FEGIES_CACHE_URL="$E2E_GUEST_CACHE_URL" \
-  FEGIES_SEED_OUT="$E2E_TMP/seed-$1.json" \
-  FEGIES_LEDGER_FILE="$E2E_TMP/ledger" \
-  bash "$REGISTER_SH" \
-    >"$FEGIES_E2E_ARTIFACTS/register-$1.out" \
-    2>"$FEGIES_E2E_ARTIFACTS/register-$1.err"
+# The e2e instance name for a cycle: <repo>.<handle> (repo chars ^[a-z0-9_-]+$,
+# handle chars ^[0-9a-zA-Z_-]+$). Deterministic per cycle index so the seed /
+# runner name assertions can name them.
+e2e_instance() {  # e2e_instance <cycle>
+  local cycle="$1"
+  printf 'projectMercury.e2e-handle-%s\n' "$cycle"
 }
 
-cycle_boot() {  # cycle_boot <slot> <serial-log-path> ; sets E2E_QEMU_PID
-  local slot="$1" serial_log="$2"
-  # Guest-side rewrite of the host portion of forgejo_url only (documented
-  # in the file header). uuid/token/cache_url/cache_secret pass through.
-  jq --arg url "$E2E_GUEST_FORGEJO_URL" \
-     '.forgejo_url = $url' "$E2E_TMP/seed-$slot.json" \
-     > "$E2E_TMP/seed-$slot.vm.json" \
-    || e2e_fail "could not write guest-view seed for slot $slot"
-  rm -f "$E2E_TMP/ga-$slot.sock" "$E2E_TMP/mon-$slot.sock"
+e2e_jobdir() {  # e2e_jobdir <instance>
+  printf '%s/jobs/%s\n' "$E2E_STATEDIR" "$1"
+}
+
+# Write <jobdir>/job.json — the per-job config the dispatcher renders from
+# jobTemplate + instance (repo/handle/runnerName filled, org, forgejoUrl host
+# view + forgejoGuestUrl guest view, credentials *names*, cacheUrl guest
+# slirp view, image store-path artifacts, raw sparse disk sizes, qemu path,
+# attic null ⇒ no token minting/unreachable host atticd in the harness).
+write_job_json() {  # write_job_json <instance>
+  local instance="$1" jobdir qemu_path
+  jobdir="$(e2e_jobdir "$instance")"
+  qemu_path="$(command -v "$QEMU_BIN")" || e2e_fail "cannot resolve qemu binary '$QEMU_BIN'"
+  local repo="${instance%%.*}" handle="${instance#*.}"
+  mkdir -p "$jobdir"
+  jq -n \
+    --arg repo "$repo" \
+    --arg handle "$handle" \
+    --arg runnerName "fegies-ci-$repo-$handle" \
+    --arg forgejoUrl "$E2E_HOST_FORGEJO_URL" \
+    --arg forgejoGuestUrl "$E2E_GUEST_FORGEJO_URL" \
+    --arg org "fegies" \
+    --arg cacheUrl "$E2E_GUEST_CACHE_URL" \
+    --arg squashfs "$(readlink -f "$FEGIES_IMAGE/system.squashfs")" \
+    --arg kernel "$(readlink -f "$FEGIES_IMAGE/kernel")" \
+    --arg initrd "$(readlink -f "$FEGIES_IMAGE/initrd")" \
+    --arg kernelParams "$(readlink -f "$FEGIES_IMAGE/kernel-params")" \
+    --arg cpuModel "host" \
+    --argjson cpus "$FEGIES_E2E_CPUS" \
+    --argjson memory "$FEGIES_E2E_MEMORY" \
+    --arg upperSize "2G" \
+    --arg tmpSize "1G" \
+    --arg repoSize "1G" \
+    --arg qemu "$qemu_path" \
+    '{
+       repo: $repo,
+       handle: $handle,
+       runnerName: $runnerName,
+       forgejoUrl: $forgejoUrl,
+       forgejoGuestUrl: $forgejoGuestUrl,
+       org: $org,
+       credentials: { runnerToken: "runner-token", cacheSecret: "cache-secret" },
+       cacheUrl: $cacheUrl,
+       image: { squashfs: $squashfs, kernel: $kernel, initrd: $initrd, kernelParams: $kernelParams },
+       cpuModel: $cpuModel,
+       cpus: $cpus,
+       memory: $memory,
+       nixUpperDiskSize: $upperSize,
+       tmpDiskSize: $tmpSize,
+       repoDiskSize: $repoSize,
+       qemu: $qemu,
+       attic: null
+     }' > "$jobdir/job.json" \
+    || e2e_fail "could not write job.json for $instance"
+  chmod 600 "$jobdir/job.json"
+}
+
+# Dispatch-leg mock fixtures: repo map row + one waiting job row for the
+# instance. Cycle `slot` uses job id `slot` and repo id `10 + slot` (unique
+# per cycle); the repo map row for the shared repo name keeps the FIRST id
+# (stable across cycles, mirroring a real Forgejo where the repo id never
+# changes), so the job row carries the id the repo map holds.
+mock_seed_job() {  # mock_seed_job <slot> <instance> <job-id>
+  local slot="$1" instance="$2" job_id="$3" repo handle repo_id repo_name
+  repo="${instance%%.*}"; handle="${instance#*.}"
+  repo_name="$(curl -fsS --max-time 10 "$E2E_HOST_FORGEJO_URL/api/v1/orgs/fegies/repos?page=1&limit=50" \
+    | jq -r --arg name "$repo" '.[] | select(.name == $name) | .name' | head -n1)"
+  if [ -n "$repo_name" ]; then
+    # Repo already mapped: reuse its id.
+    repo_id="$(curl -fsS --max-time 10 "$E2E_HOST_FORGEJO_URL/api/v1/orgs/fegies/repos?page=1&limit=50" \
+      | jq -r --arg name "$repo" '.[] | select(.name == $name) | .id' | head -n1)"
+  else
+    repo_id=$((10 + slot))
+    curl -fsS --max-time 10 -X POST "$E2E_HOST_FORGEJO_URL/_inspect/repos" \
+      -H 'Content-Type: application/json' \
+      -d "$(curl -fsS --max-time 10 "$E2E_HOST_FORGEJO_URL/_inspect/repos" \
+            | jq -c --argjson id "$repo_id" --arg name "$repo" \
+                '(. | map(select(.name != $name))) + [{"id": $id, "name": $name}]')" \
+      >/dev/null \
+      || e2e_fail "could not seed mock repo map for $instance"
+  fi
+  curl -fsS --max-time 10 -X POST "$E2E_HOST_FORGEJO_URL/_inspect/jobs" \
+    -H 'Content-Type: application/json' \
+    -d "[{\"id\": $job_id, \"attempt\": 1, \"handle\": \"$handle\", \"repo_id\": $repo_id, \"runs_on\": [\"nixos-kvm\"], \"status\": \"waiting\", \"task_id\": $((100 + job_id))}]" \
+    >/dev/null \
+    || e2e_fail "could not enqueue mock job $job_id"
+}
+
+# Assert the dispatch leg: the mock's org jobs list (with the pool label
+# filter) returns the waiting row for the instance, and the repo map resolves
+# its repo_id to the repo name.
+assert_dispatch_leg() {  # assert_dispatch_leg <instance>
+  local instance="$1" repo="${1%%.*}" handle="${1#*.}" jobs_json job_repo_id repo_name
+  jobs_json="$(curl -fsS --max-time 10 \
+    "$E2E_HOST_FORGEJO_URL/api/v1/orgs/fegies/actions/runners/jobs?labels=nixos-kvm")" \
+    || e2e_fail "dispatch leg: GET org jobs list (labels=nixos-kvm) failed"
+  printf '%s' "$jobs_json" \
+    | jq -e --arg h "$handle" '
+        type == "array"
+        and any(.[]; .handle == $h and .status == "waiting"
+                       and (.runs_on | index("nixos-kvm")) != null)' >/dev/null 2>&1 \
+    || e2e_fail "dispatch leg: mock jobs list (labels=nixos-kvm) lacks the waiting row for handle $handle (got: $(printf '%s' "$jobs_json" | head -c 300))"
+  job_repo_id="$(printf '%s' "$jobs_json" \
+    | jq -r --arg h "$handle" '.[] | select(.handle == $h) | .repo_id' | head -n1)"
+  repo_name="$(curl -fsS --max-time 10 \
+    "$E2E_HOST_FORGEJO_URL/api/v1/orgs/fegies/repos?page=1&limit=50" \
+    | jq -r --argjson id "$job_repo_id" '.[] | select(.id == $id) | .name' | head -n1)"
+  [ "$repo_name" = "$repo" ] \
+    || e2e_fail "dispatch leg: repo map does not resolve repo_id=$job_repo_id to '$repo' (got '$repo_name')"
+}
+
+# Per-job launcher cycle: write job.json, seed the mock job row, run
+# `fegies-ci-run <instance>` (register + seed + raw disks + exec qemu).
+cycle_run() {  # cycle_run <slot-index> <serial-log-path> ; sets E2E_QEMU_PID, E2E_INSTANCE, E2E_JOBDIR
+  local slot="$1" serial_log="$2" instance jobdir
+  instance="$(e2e_instance "$slot")"
+  jobdir="$(e2e_jobdir "$instance")"
+  E2E_INSTANCE="$instance"
+  E2E_JOBDIR="$jobdir"
+  rm -rf "$jobdir"
+  write_job_json "$instance"
+  # Dispatch leg: mock job row + repo map row for this instance.
+  mock_seed_job "$slot" "$instance" "$slot"
+  assert_dispatch_leg "$instance"
+  say "  dispatch leg: mock jobs list row for handle ${instance#*.} (labels filter) + repo map ok"
   {
-    echo "boot script: $BOOT_SH"
-    echo "seed (guest view): $E2E_TMP/seed-$slot.vm.json"
-    echo "store squashfs: $FEGIES_IMAGE/system.squashfs"
-    echo "per-job disks: $E2E_TMP/upper-$slot.qcow2 $E2E_TMP/tmp-$slot.qcow2 $E2E_TMP/repo-$slot.qcow2"
+    echo "launcher: $LAUNCHER_BIN"
+    echo "instance: $instance"
+    echo "job dir: $jobdir"
+    echo "job.json:"
+    cat "$jobdir/job.json"
+    echo
     echo "qemu: $(command -v "$QEMU_BIN")"
     echo "cpus=$FEGIES_E2E_CPUS memory=$FEGIES_E2E_MEMORY"
   } > "$FEGIES_E2E_ARTIFACTS/qemu-$slot.invocation"
-  env FEGIES_SQUASHFS="$FEGIES_IMAGE/system.squashfs" \
-      FEGIES_KERNEL="$FEGIES_IMAGE/kernel" \
-      FEGIES_INITRD="$FEGIES_IMAGE/initrd" \
-      FEGIES_KERNEL_PARAMS="$FEGIES_IMAGE/kernel-params" \
-      FEGIES_SEED="$E2E_TMP/seed-$slot.vm.json" \
-      FEGIES_NIX_UPPER="$E2E_TMP/upper-$slot.qcow2" \
-      FEGIES_TMP_DISK="$E2E_TMP/tmp-$slot.qcow2" \
-      FEGIES_REPO_DISK="$E2E_TMP/repo-$slot.qcow2" \
-      FEGIES_QEMU="$QEMU_BIN" FEGIES_QEMU_IMG="$QEMU_IMG_BIN" \
-      FEGIES_QEMU_GA_SOCKET="$E2E_TMP/ga-$slot.sock" \
-      FEGIES_MONITOR_SOCKET="$E2E_TMP/mon-$slot.sock" \
-      FEGIES_CPUS="$FEGIES_E2E_CPUS" FEGIES_MEMORY="$FEGIES_E2E_MEMORY" \
-      FEGIES_SLOT="$slot" \
-      bash "$BOOT_SH" \
+  # The launcher replaces itself with qemu (exec) — the backgrounded pid is
+  # the launcher pid until exec, then the qemu pid. stdout is the VM serial
+  # console; stderr is the launcher's own log + qemu diagnostics.
+  env FEGIES_STATEDIR="$E2E_STATEDIR" \
+      CREDENTIALS_DIRECTORY="$E2E_CREDS" \
+      "$LAUNCHER_BIN" "$instance" \
       >"$serial_log" \
       2>"$FEGIES_E2E_ARTIFACTS/qemu-$slot.err" &
   E2E_QEMU_PID=$!
-  echo "qemu pid: $E2E_QEMU_PID" >> "$FEGIES_E2E_ARTIFACTS/qemu-$slot.invocation"
+  echo "qemu/launcher pid: $E2E_QEMU_PID" >> "$FEGIES_E2E_ARTIFACTS/qemu-$slot.invocation"
 }
 
 # Boot marker check for one serial log.
@@ -417,7 +569,8 @@ boot_abort_check() {  # boot_abort_check <serial-log>
 # --------------------------------------------------------------------------- #
 
 e2e_main() {
-  local cnt cnt_before cnt_after delta rc serial
+  local cnt cnt_before cnt_after delta rc serial instance jobdir handle tc
+  local seed secret_len
 
   # Artifact/scratch wiring happens before anything else: every failure
   # path needs somewhere to leave evidence.
@@ -438,10 +591,7 @@ e2e_main() {
   need_tool timeout
   need_tool tail
   need_tool "$QEMU_BIN"
-  need_tool "$QEMU_IMG_BIN"
   [ -f "$MOCK_PY" ] || e2e_fail "tests/mock_forgejo.py not found at $MOCK_PY (FEGIES_TESTS_DIR wrong?)"
-  [ -f "$REGISTER_SH" ] || e2e_fail "lib/fegies-ci-register.sh not found at $REGISTER_SH (FEGIES_LIB_DIR wrong?)"
-  [ -f "$BOOT_SH" ] || e2e_fail "lib/fegies-ci-boot.sh not found at $BOOT_SH (FEGIES_LIB_DIR wrong?)"
   if [ ! -c /dev/kvm ]; then
     e2e_fail "/dev/kvm is missing: booting the runner VM requires hardware KVM"
   fi
@@ -453,18 +603,27 @@ e2e_main() {
       || e2e_fail "FEGIES_IMAGE=$FEGIES_IMAGE misses the direct-kernel artifact $artifact"
   done
   RUNNER_BIN="$(resolve_runner_bin)" || e2e_fail "no forgejo-runner binary: set FEGIES_E2E_RUNNER or put one on PATH"
+  LAUNCHER_BIN="$(resolve_launcher_bin)" \
+    || e2e_fail "no fegies-ci-run launcher binary: set FEGIES_E2E_DISPATCH_BIN or put the fegies-ci-dispatch package (bin/fegies-ci-run) on PATH"
   say "  image: $FEGIES_IMAGE"
   say "  runner binary: $RUNNER_BIN"
+  say "  launcher binary: $LAUNCHER_BIN"
+  # Fresh per-run statedir (launcher job dirs) + registered-runner fixtures.
+  rm -rf "$E2E_STATEDIR"
+  mkdir -p "$E2E_STATEDIR/jobs"
 
   # --- 1. assets -------------------------------------------------------------
   say "phase 1/8: assets"
-  printf 'fegies-test-token\n' > "$E2E_TMP/runner-token"
-  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$E2E_TMP/cache-secret"
-  [ "$(tr -d '[:space:]' < "$E2E_TMP/cache-secret" | wc -c)" = 64 ] \
+  # Credentials directory (the LoadCredential / $CREDENTIALS_DIRECTORY analogue
+  # the launcher reads by *name* from job.json.credentials).
+  mkdir -p "$E2E_CREDS"
+  printf 'fegies-test-token\n' > "$E2E_CREDS/runner-token"
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$E2E_CREDS/cache-secret"
+  [ "$(tr -d '[:space:]' < "$E2E_CREDS/cache-secret" | wc -c)" = 64 ] \
     || e2e_fail "generated cache-secret is not 64 hex chars"
-  cp "$E2E_TMP/runner-token" "$E2E_TMP/cache-secret" "$FEGIES_E2E_ARTIFACTS/"
-  note "runner-token written WITH trailing newline (exercises register's whitespace trim)"
-  note "cache-secret is exactly 64 hex chars"
+  cp "$E2E_CREDS/runner-token" "$E2E_CREDS/cache-secret" "$FEGIES_E2E_ARTIFACTS/"
+  note "runner-token written WITH trailing newline (exercises the launcher's whitespace trim)"
+  note "cache-secret is exactly 64 hex chars (read raw, byte-for-byte)"
 
   # --- 2. mock + cache server -------------------------------------------------
   say "phase 2/8: mock Forgejo + cache server"
@@ -508,7 +667,7 @@ cache:
   dir: $E2E_TMP/cache
   port: $CACHE_PORT
   host: 127.0.0.1
-  secret_url: file:$E2E_TMP/cache-secret
+  secret_url: file:$E2E_CREDS/cache-secret
 EOF
   cp "$E2E_TMP/cache-server.yaml" "$FEGIES_E2E_ARTIFACTS/cache-server.yaml"
   "$RUNNER_BIN" cache-server --config "$E2E_TMP/cache-server.yaml" \
@@ -532,35 +691,78 @@ EOF
   # host: 127.0.0.1 — the loopback-bind hardening, asserted empirically.
   say "  cache-server up, loopback bound: http://127.0.0.1:$CACHE_PORT"
 
-  # --- 3. register slot 1 --------------------------------------------------------
-  say "phase 3/8: register slot 1"
-  if ! cycle_register 1; then
-    e2e_fail "fegies-ci-register.sh failed for slot 1: $(head -c 500 "$FEGIES_E2E_ARTIFACTS/register-1.err" 2>/dev/null) $(head -c 500 "$FEGIES_E2E_ARTIFACTS/register-1.out" 2>/dev/null)"
-  fi
-  say "  $(tr -d '\n' < "$FEGIES_E2E_ARTIFACTS/register-1.out")"
-  jq -e '.uuid | type == "string" and length > 0' "$E2E_TMP/seed-1.json" >/dev/null 2>&1 \
-    || e2e_fail "seed-1.json: uuid missing or empty"
-  jq -e '.token | type == "string" and length > 0' "$E2E_TMP/seed-1.json" >/dev/null 2>&1 \
-    || e2e_fail "seed-1.json: token missing or empty"
-  jq -e --arg u "$E2E_GUEST_CACHE_URL" '.cache_url == $u' "$E2E_TMP/seed-1.json" >/dev/null 2>&1 \
-    || e2e_fail "seed-1.json: cache_url is '$(jq -r .cache_url "$E2E_TMP/seed-1.json" 2>/dev/null)', expected $E2E_GUEST_CACHE_URL"
-  jq -e --arg u "$E2E_HOST_FORGEJO_URL" '.forgejo_url == $u' "$E2E_TMP/seed-1.json" >/dev/null 2>&1 \
-    || e2e_fail "seed-1.json: forgejo_url (host view) mismatch"
-  secret_len="$(jq -r '.cache_secret | length' "$E2E_TMP/seed-1.json" 2>/dev/null)"
+  # --- 3. dispatch leg + launcher (job dir 1) -----------------------------------
+  # The dispatcher is not started (no systemd in the harness): its outputs for
+  # one waiting job — the mock job row/repo map it reacts to, and the per-run
+  # job dir/job.json it renders — are materialised, then fegies-ci-run is
+  # invoked exactly as the systemd template's ExecStart would (registers the
+  # ephemeral org runner, writes seed.json with the handle, makes the raw
+  # disks, execs qemu).
+  say "phase 3/8: dispatch leg + launcher (job dir 1)"
+  instance="$(e2e_instance 1)"
+  handle="${instance#*.}"
+  cycle_run 1 "$FEGIES_E2E_ARTIFACTS/serial-1.log"
+  # The launcher logs to qemu-1.err; wait for the registration line (or an
+  # early exit) before asserting the seed/registry artifacts it wrote.
+  tc=0
+  while :; do
+    if grep -q "registered runner" "$FEGIES_E2E_ARTIFACTS/qemu-1.err" 2>/dev/null; then
+      break
+    fi
+    if ! kill -0 "$E2E_QEMU_PID" 2>/dev/null; then
+      e2e_fail "fegies-ci-run exited before registering (qemu-1.err: $(head -c 800 "$FEGIES_E2E_ARTIFACTS/qemu-1.err" 2>/dev/null))"
+    fi
+    tc=$((tc + 1))
+    [ "$tc" -gt $((FEGIES_E2E_TIMEOUT_SERVICE * 5)) ] && \
+      e2e_fail "fegies-ci-run did not log runner registration within ${FEGIES_E2E_TIMEOUT_SERVICE}s (qemu-1.err: $(head -c 500 "$FEGIES_E2E_ARTIFACTS/qemu-1.err" 2>/dev/null))"
+    sleep 0.2
+  done
+  grep -m1 "registered runner" "$FEGIES_E2E_ARTIFACTS/qemu-1.err" || true
+  jobdir="$E2E_JOBDIR"
+  seed="$jobdir/seed.json"
+  [ -f "$seed" ] || e2e_fail "launcher did not write $seed"
+  [ "$(stat -c %a "$seed" 2>/dev/null)" = 600 ] \
+    || e2e_fail "seed.json mode is $(stat -c %a "$seed" 2>/dev/null), expected 600"
+  jq -e '.uuid | type == "string" and length > 0' "$seed" >/dev/null 2>&1 \
+    || e2e_fail "seed.json: uuid missing or empty"
+  jq -e '.token | type == "string" and length > 0' "$seed" >/dev/null 2>&1 \
+    || e2e_fail "seed.json: token missing or empty"
+  jq -e --arg u "$E2E_GUEST_CACHE_URL" '.cache_url == $u' "$seed" >/dev/null 2>&1 \
+    || e2e_fail "seed.json: cache_url is '$(jq -r .cache_url "$seed" 2>/dev/null)', expected $E2E_GUEST_CACHE_URL"
+  jq -e --arg u "$E2E_GUEST_FORGEJO_URL" '.forgejo_url == $u' "$seed" >/dev/null 2>&1 \
+    || e2e_fail "seed.json: forgejo_url (guest view, forgejoGuestUrl) is '$(jq -r .forgejo_url "$seed" 2>/dev/null)', expected $E2E_GUEST_FORGEJO_URL"
+  jq -e --arg h "$handle" '.handle == $h' "$seed" >/dev/null 2>&1 \
+    || e2e_fail "seed.json: handle is '$(jq -r '.handle // "<missing>"' "$seed" 2>/dev/null)', expected $handle"
+  secret_len="$(jq -r '.cache_secret | length' "$seed" 2>/dev/null)"
   [ "$secret_len" = 64 ] \
-    || e2e_fail "seed-1.json: cache_secret is '$secret_len' chars, expected 64 (register copies the host cache server's byte-for-byte secret)"
-  [ "$(wc -l < "$E2E_TMP/ledger")" = 1 ] || e2e_fail "ledger must have exactly 1 line after the slot-1 register"
-  cp "$E2E_TMP/seed-1.json" "$E2E_TMP/ledger" "$FEGIES_E2E_ARTIFACTS/" 2>/dev/null
+    || e2e_fail "seed.json: cache_secret is '$secret_len' chars, expected 64 (launcher copies the host cache server's byte-for-byte secret)"
+  # runner.id pid record (used by the dispatcher's orphan-runner sweep).
+  [ -s "$jobdir/runner.id" ] || e2e_fail "launcher did not write $jobdir/runner.id"
+  [ "$(tr -d '[:space:]' < "$jobdir/runner.id" | grep -cE '^[0-9]+$' || true)" = 1 ] \
+    || e2e_fail "runner.id is not a numeric id: '$(head -c 100 "$jobdir/runner.id")'"
+  # Raw sparse disks (created by the launcher via set_len; not qcow2).
+  for disk in upper.raw tmp.raw repo.raw; do
+    [ -f "$jobdir/$disk" ] || e2e_fail "launcher did not create raw disk $jobdir/$disk"
+    [ ! -e "$jobdir/$disk.qcow2" ] || e2e_fail "unexpected qcow2 disk $jobdir/$disk.qcow2 (raw sparse only)"
+  done
+  [ "$(stat -c %s "$jobdir/upper.raw" 2>/dev/null)" = 2147483648 ] \
+    || e2e_fail "upper.raw size is $(stat -c %s "$jobdir/upper.raw" 2>/dev/null), expected 2G (2147483648)"
+  cp "$seed" "$jobdir/job.json" "$jobdir/runner.id" "$FEGIES_E2E_ARTIFACTS/" 2>/dev/null
+  # Org-scoped ephemeral runner registered under fegies-ci-<repo>-<handle>.
   mock_get "/_inspect/runners" |
-    jq -e 'length == 1 and .[0].name == "fegies-ci-slot-1" and .[0].ephemeral == true' >/dev/null 2>&1 \
-    || e2e_fail "mock /_inspect/runners: expected exactly one ephemeral runner named fegies-ci-slot-1"
-  say "  seed JSON ok (uuid/token non-empty, cache_secret 64 h, chmod 600)"
-  say "  ledger ok (1 line), mock registry ok (ephemeral fegies-ci-slot-1)"
+    jq -e --arg n "fegies-ci-${instance%%.*}-$handle" \
+      'length == 1 and .[0].name == $n and .[0].ephemeral == true' >/dev/null 2>&1 \
+    || e2e_fail "mock /_inspect/runners: expected exactly one ephemeral runner named fegies-ci-${instance%%.*}-$handle (got $(mock_get "/_inspect/runners" | jq -c '[.[].name]' 2>/dev/null))"
+  mock_get "/_inspect/requests" |
+    jq -e --arg p "/api/v1/orgs/fegies/actions/runners" \
+      'any(.[]; .method == "POST" and .path == $p and .auth == "token fegies-test-token")' >/dev/null 2>&1 \
+    || e2e_fail "mock request log lacks the org-scoped runner registration POST (token auth, trim of trailing newline)"
+  say "  seed ok (uuid/token non-empty, handle=$handle, cache_secret 64 h, chmod 600, guest-view forgejo_url)"
+  say "  runner.id ok, raw sparse disks ok (upper=2G/tmp=1G/repo=1G), mock registry ok (ephemeral fegies-ci-${instance%%.*}-$handle)"
 
-  # --- 4. boot slot 1 ---------------------------------------------------------------
-  say "phase 4/8: boot slot 1 (serial log: artifacts/serial-1.log)"
+  # --- 4. boot (job dir 1) ------------------------------------------------------------
+  say "phase 4/8: VM boot (serial log: artifacts/serial-1.log)"
   tc=$SECONDS
-  cycle_boot 1 "$FEGIES_E2E_ARTIFACTS/serial-1.log"
   say "  qemu pid $E2E_QEMU_PID ($(head -n 3 "$FEGIES_E2E_ARTIFACTS/qemu-1.invocation" | tr '\n' ' '))"
   E2E_LAST_PROGRESS=0
   E2E_BOOT_MODE=""
@@ -578,9 +780,9 @@ EOF
   done
   E2E_T_BOOT=$((SECONDS - tc))
   say "  marker (a): boot complete after ${E2E_T_BOOT}s (mode: $E2E_BOOT_MODE)"
-  [ -S "$E2E_TMP/ga-1.sock" ] \
-    || e2e_fail "marker (b): guest agent chardev socket $E2E_TMP/ga-1.sock missing — the virtio-serial channel did not come up"
-  say "  marker (b): guest agent socket present on the host side"
+  [ -S "$jobdir/ga.sock" ] \
+    || e2e_fail "marker (b): guest agent chardev socket $jobdir/ga.sock missing — the virtio-serial channel did not come up"
+  say "  marker (b): guest agent socket present on the host side ($jobdir/ga.sock)"
 
   # --- 5. runner golden path ---------------------------------------------------------
   say "phase 5/8: runner golden path (markers c + d, then journal read)"
@@ -633,7 +835,7 @@ EOF
   : > "$FEGIES_E2E_ARTIFACTS/runner-journal.txt"
   tc=$SECONDS
   E2E_JOURNAL_OFFLINE=no
-  if fetch_runner_journal "$E2E_TMP/ga-1.sock" "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" \
+  if fetch_runner_journal "$E2E_JOBDIR/ga.sock" "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" \
       "$FEGIES_E2E_TIMEOUT_GA" 2>"$FEGIES_E2E_ARTIFACTS/ga-journal.err"; then
     say "  guest journal fetched in $((SECONDS - tc))s ($(wc -l < "$FEGIES_E2E_ARTIFACTS/runner-journal.txt") lines)"
   else
@@ -674,15 +876,32 @@ switching to offline nix-upper decode after shutdown"
       e2e_fail "guest journal lacks the 'fegies-ci: nested-kvm status: dev-kvm=<...>' marker line (fegies-ci-runner ExecStartPre)"
     fi
   }
+  # Handle reached the guest and drove `one-job --handle`: the runner's
+  # ExecStart script echoes the seed handle it read (`fegies-ci: seed
+  # handle=<h>`), emitted right before the one-job invocation. Skipped only
+  # when the journal could not be read at all (same policy as the markers).
+  assert_guest_handle_marker() {
+    if [ ! -s "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" ]; then
+      return 0
+    fi
+    if grep -qF "fegies-ci: seed handle=$handle" "$FEGIES_E2E_ARTIFACTS/runner-journal.txt"; then
+      say "  seed handle marker present in the guest journal: fegies-ci: seed handle=$handle"
+    else
+      say "--- runner journal (last 20, handle search) ---"
+      grep -n "fegies-ci" "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" | tail -n 20 || true
+      e2e_fail "guest journal lacks the 'fegies-ci: seed handle=$handle' marker line (handle-aware one-job)"
+    fi
+  }
   if [ "$E2E_JOURNAL_OFFLINE" = no ]; then
     assert_runner_journal_clean
     assert_nested_kvm_status_marker
+    assert_guest_handle_marker
   fi
 
   # --- 6. graceful shutdown ------------------------------------------------------------
   say "phase 6/8: graceful powerdown (qemu monitor system_powerdown)"
   tc=$SECONDS
-  echo system_powerdown | socat - UNIX-CONNECT:"$E2E_TMP/mon-1.sock" \
+  echo system_powerdown | socat - UNIX-CONNECT:"$E2E_JOBDIR/monitor.sock" \
     || e2e_fail "could not send system_powerdown over the qemu monitor socket"
   E2E_LAST_PROGRESS=0
   while kill -0 "$E2E_QEMU_PID" 2>/dev/null; do
@@ -717,47 +936,43 @@ switching to offline nix-upper decode after shutdown"
   console_stopped="$(grep -hc "Stopped Fegies CI ephemeral Forgejo runner" "$serial" 2>/dev/null || true)"
   console_stopped="${console_stopped:-0}"
   if [ "$console_stopped" -lt 1 ] || [ "$console_traces" -lt 1 ]; then
-    if [ -f "$E2E_TMP/upper-1.qcow2" ] \
-       && command -v qemu-img >/dev/null 2>&1 && command -v debugfs >/dev/null 2>&1 \
+    if [ -f "$E2E_JOBDIR/upper.raw" ] \
+       && command -v debugfs >/dev/null 2>&1 \
        && command -v journalctl >/dev/null 2>&1; then
       tc=$SECONDS
-      say "  console missed shutdown traces; decoding the guest journal from the nix-upper disk"
-      # The upper disk is a RAW ext4 filesystem (mkfs'd in the guest initrd,
-      # no partition table) — qemu-img convert to raw and debugfs it
-      # directly, no partition slice needed anymore.
-      if ! qemu-img convert -O raw -f qcow2 "$E2E_TMP/upper-1.qcow2" "$E2E_TMP/upper.raw"; then
-        say "  WARN: qemu-img convert failed"
-      else
-        rm -rf "$E2E_TMP/jd"
-        mkdir -p "$E2E_TMP/jd"
-        # The overlay's upperdir is the `upper/` SUBDIR on the nix-upper
-        # disk (workdir sits beside it) — the persisted journal lives at
-        # /upper/var/log/journal, not /var/log/journal.
-        debugfs -R "rdump /upper/var/log/journal $E2E_TMP/jd" "$E2E_TMP/upper.raw" \
-          > "$FEGIES_E2E_ARTIFACTS/debugfs.log" 2>&1 || say "  WARN: debugfs rc=$? (artifact: debugfs.log)"
-        say "  nix-upper snapshot kept: $(cp --sparse=always "$E2E_TMP/upper-1.qcow2" "$FEGIES_E2E_ARTIFACTS/upper-1.qcow2" 2>/dev/null && echo yes || echo no); extracted: $(find "$E2E_TMP/jd" -type f 2>/dev/null | head -5 | tr '\n' ' ')"
-        nfiles=0
-        # rdump mirrors by SOURCE basename: /var/log/journal -> <tmp>/journal/
-        while IFS= read -r -d '' mid; do
-          nfiles=$((nfiles + 1))
-          journalctl --no-pager -D "$mid" -n 400 \
-            --unit fegies-ci-runner.service \
-            >> "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" 2>>"$FEGIES_E2E_ARTIFACTS/ga-journal.err" || true
-          journalctl --no-pager -D "$mid" -n 800 --no-hostname \
-            > "$FEGIES_E2E_ARTIFACTS/guest-system.txt" 2>/dev/null || true
-        done < <(find "$E2E_TMP/jd" -mindepth 2 -maxdepth 2 -type d -print0 2>/dev/null)
-        if [ "$nfiles" = 0 ]; then
-          say "  WARN: no journal directory found in the nix-upper upper tree (persisted journald absent?)"
-          find "$E2E_TMP/jd" -maxdepth 4 2>/dev/null | head -10 >> "$FEGIES_E2E_ARTIFACTS/debugfs.log" || true
-        fi
-        say "  offline decode done in $((SECONDS - tc))s (runner journal: $(wc -l < "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" 2>/dev/null) lines)"
-        assert_runner_journal_clean
-        assert_nested_kvm_status_marker
-        cat "${E2E_STRIPPED[1]}" "$FEGIES_E2E_ARTIFACTS/guest-system.txt" \
-          > "$E2E_TMP/merged-evidence.txt" 2>/dev/null || true
-        serial="$E2E_TMP/merged-evidence.txt"
+      say "  console missed shutdown traces; decoding the guest journal from the nix-upper raw disk"
+      # The launcher creates upper.raw as a sparse RAW ext4 image (mkfs'd in
+      # the guest initrd, no partition table) — debugfs it directly, no
+      # qemu-img conversion / partition slice needed.
+      rm -rf "$E2E_TMP/jd"
+      mkdir -p "$E2E_TMP/jd"
+      # The overlay's upperdir is the `upper/` SUBDIR on the nix-upper
+      # disk (workdir sits beside it) — the persisted journal lives at
+      # /upper/var/log/journal, not /var/log/journal.
+      debugfs -R "rdump /upper/var/log/journal $E2E_TMP/jd" "$E2E_JOBDIR/upper.raw" \
+        > "$FEGIES_E2E_ARTIFACTS/debugfs.log" 2>&1 || say "  WARN: debugfs rc=$? (artifact: debugfs.log)"
+      say "  nix-upper snapshot kept: $(cp --sparse=always "$E2E_JOBDIR/upper.raw" "$FEGIES_E2E_ARTIFACTS/upper.raw" 2>/dev/null && echo yes || echo no); extracted: $(find "$E2E_TMP/jd" -type f 2>/dev/null | head -5 | tr '\n' ' ')"
+      nfiles=0
+      # rdump mirrors by SOURCE basename: /var/log/journal -> <tmp>/journal/
+      while IFS= read -r -d '' mid; do
+        nfiles=$((nfiles + 1))
+        journalctl --no-pager -D "$mid" -n 400 \
+          --unit fegies-ci-runner.service \
+          >> "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" 2>>"$FEGIES_E2E_ARTIFACTS/ga-journal.err" || true
+        journalctl --no-pager -D "$mid" -n 800 --no-hostname \
+          > "$FEGIES_E2E_ARTIFACTS/guest-system.txt" 2>/dev/null || true
+      done < <(find "$E2E_TMP/jd" -mindepth 2 -maxdepth 2 -type d -print0 2>/dev/null)
+      if [ "$nfiles" = 0 ]; then
+        say "  WARN: no journal directory found in the nix-upper upper tree (persisted journald absent?)"
+        find "$E2E_TMP/jd" -maxdepth 4 2>/dev/null | head -10 >> "$FEGIES_E2E_ARTIFACTS/debugfs.log" || true
       fi
-      rm -f "$E2E_TMP/upper.raw"
+      say "  offline decode done in $((SECONDS - tc))s (runner journal: $(wc -l < "$FEGIES_E2E_ARTIFACTS/runner-journal.txt" 2>/dev/null) lines)"
+      assert_runner_journal_clean
+      assert_nested_kvm_status_marker
+      assert_guest_handle_marker
+      cat "${E2E_STRIPPED[1]}" "$FEGIES_E2E_ARTIFACTS/guest-system.txt" \
+        > "$E2E_TMP/merged-evidence.txt" 2>/dev/null || true
+      serial="$E2E_TMP/merged-evidence.txt"
     else
       say "  WARN: offline journal decode unavailable; console-only shutdown assertions"
     fi
@@ -776,14 +991,36 @@ switching to offline nix-upper decode after shutdown"
 
   # --- 7. kill path (slot 2) --------------------------------------------------------------
   if [ "$FEGIES_E2E_SLOT2" = 1 ]; then
-    say "phase 7/8: kill path (slot 2 cycle, SIGTERM qemu)"
-    if ! cycle_register 2; then
-      e2e_fail "register slot 2 failed: $(head -c 500 "$FEGIES_E2E_ARTIFACTS/register-2.err" 2>/dev/null) $(head -c 500 "$FEGIES_E2E_ARTIFACTS/register-2.out" 2>/dev/null)"
-    fi
-    [ "$(wc -l < "$E2E_TMP/ledger")" = 2 ] || e2e_fail "ledger must have 2 lines after the slot-2 register"
-    say "  slot 2 registered ($(tr -d '\n' < "$FEGIES_E2E_ARTIFACTS/register-2.out"))"
+    say "phase 7/8: kill path (job dir 2 cycle, SIGTERM qemu)"
+    instance="$(e2e_instance 2)"
+    handle="${instance#*.}"
+    cycle_run 2 "$FEGIES_E2E_ARTIFACTS/serial-2.log"
+    # Wait for the second registration (launcher logs it before exec'ing qemu);
+    # the mock registry then holds both ephemeral org runners.
+    tc=0
+    while :; do
+      if grep -q "registered runner" "$FEGIES_E2E_ARTIFACTS/qemu-2.err" 2>/dev/null; then
+        break
+      fi
+      if ! kill -0 "$E2E_QEMU_PID" 2>/dev/null; then
+        e2e_fail "fegies-ci-run (job dir 2) exited before registering (qemu-2.err: $(head -c 800 "$FEGIES_E2E_ARTIFACTS/qemu-2.err" 2>/dev/null))"
+      fi
+      tc=$((tc + 1))
+      [ "$tc" -gt $((FEGIES_E2E_TIMEOUT_SERVICE * 5)) ] && \
+        e2e_fail "fegies-ci-run (job dir 2) did not log runner registration within ${FEGIES_E2E_TIMEOUT_SERVICE}s"
+      sleep 0.2
+    done
+    grep -m1 "registered runner" "$FEGIES_E2E_ARTIFACTS/qemu-2.err" || true
+    [ -f "$E2E_JOBDIR/seed.json" ] || e2e_fail "launcher did not write $E2E_JOBDIR/seed.json (job dir 2)"
+    jq -e --arg h "$handle" '.handle == $h' "$E2E_JOBDIR/seed.json" >/dev/null 2>&1 \
+      || e2e_fail "seed.json (job dir 2): handle mismatch"
+    mock_get "/_inspect/runners" |
+      jq -e --arg n "fegies-ci-${instance%%.*}-$handle" \
+        'length == 2 and any(.[]; .name == $n and .ephemeral == true)' >/dev/null 2>&1 \
+      || e2e_fail "mock /_inspect/runners: expected 2 ephemeral runners incl. $n (got $(mock_get "/_inspect/runners" | jq -c '[.[].name]' 2>/dev/null))"
+    say "  job dir 2 registered ($(grep -m1 "registered runner" "$FEGIES_E2E_ARTIFACTS/qemu-2.err" || true))"
+    cp "$E2E_JOBDIR/seed.json" "$FEGIES_E2E_ARTIFACTS/seed-2.json" 2>/dev/null || true
     tc=$SECONDS
-    cycle_boot 2 "$FEGIES_E2E_ARTIFACTS/serial-2.log"
     E2E_LAST_PROGRESS=0
     E2E_BOOT_MODE=""
     while :; do
@@ -861,6 +1098,31 @@ resolve_runner_bin() {
   fi
   local on_path
   on_path="$(command -v forgejo-runner 2>/dev/null || true)"
+  if [ -n "$on_path" ] && [ -x "$on_path" ]; then
+    printf '%s\n' "$on_path"
+    return 0
+  fi
+  return 1
+}
+
+# Resolves the per-job launcher binary (fegies-ci-run, from the
+# fegies-ci-dispatch package): FEGIES_E2E_DISPATCH_BIN (binary or package dir
+# with bin/fegies-ci-run) wins; otherwise PATH. Prints the path; nonzero exit
+# when nothing suitable is found.
+resolve_launcher_bin() {
+  if [ -n "${FEGIES_E2E_DISPATCH_BIN:-}" ]; then
+    if [ -f "$FEGIES_E2E_DISPATCH_BIN" ] && [ -x "$FEGIES_E2E_DISPATCH_BIN" ]; then
+      printf '%s\n' "$FEGIES_E2E_DISPATCH_BIN"
+      return 0
+    fi
+    if [ -f "$FEGIES_E2E_DISPATCH_BIN/bin/fegies-ci-run" ] && [ -x "$FEGIES_E2E_DISPATCH_BIN/bin/fegies-ci-run" ]; then
+      printf '%s\n' "$FEGIES_E2E_DISPATCH_BIN/bin/fegies-ci-run"
+      return 0
+    fi
+    return 1
+  fi
+  local on_path
+  on_path="$(command -v fegies-ci-run 2>/dev/null || true)"
   if [ -n "$on_path" ] && [ -x "$on_path" ]; then
     printf '%s\n' "$on_path"
     return 0

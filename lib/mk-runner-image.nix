@@ -1,11 +1,10 @@
 # Builds the DIRECT-KERNEL boot artifacts for a per-job CI runner VM.
 #
 # Replacement for the old make-disk-image.nix flow: no qcow2 root disk, no
-# grub (`boot.loader.grub` is off in modules/vm-image.nix; the `nixos.qcow2`
-# README example is stale on purpose — a later docs pass fixes it).
+# grub (`boot.loader.grub` is off in modules/vm-image.nix).
 #
-# Returns an attribute set flattened for the lib/fegies-ci-boot.sh env
-# contract; flake outputs must stay derivations, so
+# Returns an attribute set consumed by the dispatcher's job template
+# (`fegies-ci-run` job.json image paths); flake outputs must stay derivations, so
 # packages.x86_64-linux.ci-vm is a linkFarm of exactly these four artifacts
 # (system.squashfs / kernel / initrd / kernel-params):
 #
@@ -75,15 +74,15 @@
 #   missing references). GC whiteouts land on the per-job overlay upper
 #   disk.
 #
-# Boot layout consumed by modules/pool.nix + lib/fegies-ci-boot.sh
+# Boot layout consumed by modules/pool.nix + fegies-ci-run (lib/fegies-ci-dispatch)
 # (WORKSTREAM C):
 #
 #   qemu-system-x86_64 …
 #     -kernel  …/bzImage
 #     -initrd  …/initrd
 #     -append "$(cat …/kernel-params)"          (console=ttyS0 … init=…)
-#     -drive system.squashfs,if=virtio,read-only=on,format=raw
-#     -drive nix-upper.qcow2,if=virtio,…,discard=unmap   (overlay upper)
+#     -drive system.squashfs,if=none,read-only=on,format=raw (virtio-blk-pci)
+#     -drive upper.raw,if=none,format=raw                 (sparse raw overlay upper)
 #     + per-job tmp / repo disks (see modules/vm-image.nix — mounted at
 #       /tmp and the runner workdir_parent).
 #   Every drive carries qemu `serial=…` so the guest sees stable

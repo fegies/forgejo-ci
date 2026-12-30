@@ -32,19 +32,27 @@ Three hard properties:
   runner token worthless after the single job.
 - **Registration HTTP API** (Forgejo ≥ v15):
   `POST /api/v1/orgs/{org}/actions/runners` with `{"name": …, "ephemeral": true}`
-  (admin/org/user/repo scopes) returns `{id, uuid, token}` directly usable by the
-  runner — no separate registration step. See
+  returns `{id, uuid, token}` directly usable by the runner — no separate
+  registration step. See
   [forgejo-sdk issue #148](https://codeberg.org/mvdkleijn/forgejo-sdk/issues/148).
-  The **repo-scoped** variant `POST /api/v1/repos/{owner}/{repo}/actions/runners`
-  (operationId `registerRepoRunner`, verified against the live v15.0.12
-  swagger) shares the same request/response shape — that is the endpoint the
-  per-repo pool registers through.
+  The on-demand pool registers **org-scoped** (one org token; repo taken from
+  the job row's `repo_id`) — per-repo PATs are not needed. (The repo-scoped
+  variant `POST /api/v1/repos/{owner}/{repo}/actions/runners`, operationId
+  `registerRepoRunner`, exists in the v15 swagger with the same shape.)
+- **Jobs API is polling-only on v15**: `GET /api/v1/orgs/{org}/actions/runners/jobs?labels=<comma list>`
+  returns a bare array (or `null` when empty) of `{id, attempt, handle, repo_id,
+  runs_on, status, task_id}`; there is no block-until-job endpoint, no `ready`
+  status, and webhooks need Forgejo 17+ (non-LTS) — so the dispatcher polls.
+  Concurrency/`needs:`-blocked jobs report `waiting` too (claim-timeout
+  heuristic in §3). `GET /api/v1/orgs/{org}/repos` serves the `repo_id` → repo
+  name map. `one-job --handle <h>` (FetchSingleTask RPC) needs Forgejo ≥15.
+  Runner package pinned by nixos-26.11 is **forgejo-runner 13.3.0**.
 - **Runner list API has no registration timestamps** (verified against the
   live v15.0.12 swagger): `GET /api/v1/orgs/{org}/actions/runners` is a bare
   JSON array of `ActionRunner` (Gitea-style `page`/`limit` pagination,
-  `X-Total-Count` header). Staleness bookkeeping is therefore ours: the pool
-  keeps a host-side ledger (`<id> <epoch> <slot-instance>`) as the prune source of
-  truth.
+  `X-Total-Count` header). Staleness bookkeeping is therefore ours: the
+  dispatcher sweeps `fegies-ci-*` ephemeral runners with no live unit / job dir
+  (plus the per-job `runner.id` pid record) — no host-side ledger file.
 - **Actions cache.** The runner ships a cache proxy + cache server. Jobs get a
   one-time `ACTIONS_CACHE_URL` pointing at the *proxy*; the proxy signs requests
   towards the server with a shared HMAC secret that stays in the runner/cache
@@ -76,36 +84,48 @@ Three hard properties:
 
 ```
 host (bare metal NixOS, /dev/kvm)
-├─ fegies-ci-pool@<repo>.<n>.service    per-repo warm pool — one slot group
-│   (autostart want-links per repo ×   per fegies.ci.pool.repos entry;
-│    slot; wiring asserted by flake    Restart=always; RuntimeMaxSec 8 h
-│    checks)                           recycles slots (killing a still-
-│                                      running job too)
-│   1. register an ephemeral REPO-scoped runner (repo PAT, host-side only):
-│      POST /api/v1/repos/fegies/<repo>/actions/runners
-│      {"name":"fegies-ci-<repo>-<n>","ephemeral":true}
-│      and mint the slot's attic push token on the host
-│      (atticd-atticadm make-token --sub fegies-ci-slot-<n> --validity 9h
-│      --pull <repo-cache> --push <repo-cache> — no create/configure/
-│      delete grants; claims dumped to the journal)
-│   2. boot the per-job VM by DIRECT KERNEL LOADING — no bootloader, no
-│      boot disk (image = linkFarm: system.squashfs / kernel / initrd /
-│      kernel-params):
-│      -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
-│      -drive system.squashfs  read-only virtio disk — the store's lower layer
-│      -drive nix-upper.qcow2  fresh per-job ext4 (overlay upper)   40 G
-│      -drive tmp.qcow2        fresh per-job ext4 (/tmp)           16 G
-│      -drive repo.qcow2       fresh per-job ext4 (workspace)       8 G
-│      (the three qcow2 are thin, discard=unmap, deleted after the job)
-│      seed via qemu -fw_cfg name=opt/org.fegies/ci-seed,file=… (JSON:
-│      forgejo_url, uuid, token, cache_url, cache_secret[, nix_cache_*])
-│      -enable-kvm -cpu host -nic user,model=virtio-net-pci -nographic
-│      (+ guest-agent virtio-serial channel and monitor socket)
-│   3. VM takes exactly one job (forgejo-runner one-job --wait), powers off
-│      gracefully via qemu-guest-agent; Forgejo deletes the ephemeral runner
-│   4. housekeeping timers:
-│      - fegies-ci-prune: ledger-driven DELETE of stale registered runners
-│      - fegies-ci-pool-reset: self-heals a burned StartLimitBurst
+├─ fegies-ci-pool-dispatch.service     org-wide dispatcher (User=fegies-ci-pool,
+│                                      Rust, no persistent state):
+│                                      GET /orgs/{org}/actions/runners/jobs
+│                                      (one poll/tick) + /orgs/{org}/repos map,
+│                                      D-Bus UnitRemoved wake-up, admission
+│                                      (per-repo slots, maxConcurrent,
+│                                      MemAvailable ≥ minFreeMiB),
+│                                      orphan-runner DELETE + job-dir sweep
+│    └─ fegies-ci-pool@<repo>.<handle>.service   systemd template, one
+│       (started/stopped by dispatcher         instance per job, qemu PID 1
+│        via polkit-granted systemctl;         (RuntimeMaxSec 2h30m, no
+│        no want-links, no autostart)          Restart — dispatcher retries)
+│        └─ ExecStart = fegies-ci-run %i  (Rust launcher, lib/fegies-ci-dispatch)
+│           1. read /var/lib/fegies-ci-pool/jobs/<repo>.<handle>/job.json
+│           2. register an ephemeral ORG-scoped runner (org token, host-side):
+│              POST /api/v1/orgs/fegies/actions/runners
+│              {"name":"fegies-ci-<repo>-<handle>","ephemeral":true}
+│              and mint the job's attic push token (atticd-atticadm
+│              make-token --sub fegies-ci-<repo>-<handle> --validity 9h
+│              --pull <repo-cache> --push <repo-cache> — no create/configure/
+│              delete grants)
+│           3. write seed.json (0600, incl. the job handle) + create three
+│              raw SPARSE disks via set_len (no qcow2, no qemu-img):
+│              upper.raw 40 G (overlay upper), tmp.raw 16 G (/tmp),
+│              repo.raw 8 G (workspace) — all in the job dir
+│           4. exec QEMU by DIRECT KERNEL LOADING (image = linkFarm:
+│              system.squashfs / kernel / initrd / kernel-params):
+│              -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
+│              -drive system.squashfs  read-only virtio — the store's lower layer
+│              -drive upper.raw / tmp.raw / repo.raw  raw virtio drives
+│              seed via -fw_cfg name=opt/org.fegies/ci-seed,
+│              file=<jobdir>/seed.json (JSON: forgejo_url, uuid, token,
+│              cache_url, cache_secret, handle[, nix_cache_*])
+│              -enable-kvm -cpu host -nic user,model=virtio-net-pci -nographic
+│              (+ ga.sock / monitor.sock in the job dir)
+│   5. VM takes exactly one job (forgejo-runner one-job --handle <h> --wait),
+│      powers off gracefully via qemu-guest-agent; Forgejo deletes the
+│      ephemeral runner; dispatcher sweep removes the job dir
+│      (fs::remove_dir_all) once no live unit exists
+│   ...  fegies-ci-vms.slice: MemoryMax = Σ slots × (pool.memory + 512 MiB)
+│        hard ceiling; polkit rule grants fegies-ci-pool manage-units
+│        ONLY for fegies-ci-pool@* start/stop.
 ├─ fegies-ci-cache-server.service       persistent host-side Actions cache
 │    server (fixed secret, fixed disk, 7d/30d retention, 127.0.0.1:4127)
 ├─ fegies-ci-nix-mirror.service         nginx pull-through mirror of
@@ -163,8 +183,8 @@ Inside the VM (see `modules/vm-image.nix`):
 
 | Secret | Lives in | Reachable by builds? |
 | --- | --- | --- |
-| Org API token (prune housekeeping) | host only (`LoadCredential` on the prune unit) | **No** — never enters a VM |
-| Per-repo PAT (repo-scoped runner registration) | host only (`LoadCredential` as `runner-token-<repo>` on the slot unit) | **No** — never enters a VM |
+| Org API token (registration + orphan DELETE) | host only (`LoadCredential` as `runner-token` on the slot template; also used by the dispatcher's orphan sweep) | **No** — never enters a VM |
+| Read-only org dispatch token | host only (`LoadCredential` as `fegies-ci-dispatch-token` on `fegies-ci-pool-dispatch.service`; jobs list + repo map) | **No** — never enters a VM |
 | Ephemeral runner UUID/token | injected into the VM per boot | Yes — rides in the seed (same user as the runner); but server-enforced single-use: **dead after the job**, no residual risk |
 | Cache HMAC secret | host cache server + in-VM runner proxy (`LoadCredential`, enters VMs *inside the seed*) | **Yes — residual risk (below)**: jobs run as the same user as the proxy, so a malicious job can forge cache requests for any repo (cross-repo poisoning) until rotation |
 | Attic push token (per-repo) | minted on the host at slot start (`atticd-atticadm make-token`), rides the seed | **Yes — residual risk (below)**: by design — the job's nix needs it to push. Pattern-scoped to that repo's cache only (pull+push, no create/configure/delete grants), 9 h validity |
@@ -182,12 +202,13 @@ HMAC secret and the attic push token. The attic token joins the seed **by
 design** (the job's nix must use it to push build outputs), so the question
 is blast radius, not exposure:
 
-- **repo-pinned slots**: a slot registers through its repo's PAT against the
-  repo-scoped API, so it only ever picks up that repo's jobs — and its attic
-  token is pattern-scoped to **that repo's cache only**;
-- **9 h TTL**: the token dies with the slot budget (validity exceeds the 8 h
-  `RuntimeMaxSec` by construction); **rotation is automatic** — re-registering
-  slots mints fresh tokens;
+- **org-scoped runners, repo from `repo_id`**: runners register org-wide, but
+  the dispatcher launches an instance only for a job row whose `repo_id` maps
+  to a configured pool repo; the per-job attic token is pattern-scoped to
+  **that repo's cache only** (`--pull <repo> --push <repo>`);
+- **9 h TTL**: the token dies with the job's `RuntimeMaxSec` (2h30m, validity
+  exceeds it by construction); **rotation is automatic** — each launch registers
+  a fresh runner and mints a fresh token;
 - **loopback-only servers**: the Actions cache server, atticd and the nix
   mirror all bind host loopback; the remaining exposure is the host itself;
 - the **PR guard is depth-of-defense only**: the push hook skips
@@ -196,7 +217,7 @@ is blast radius, not exposure:
 
 Net: a malicious **fork-PR** can poison *only its own repo's* attic cache,
 for ≤9 h — the same residual class as repo R trusting its own workflows. The
-long-lived secrets are only atticd's RS256 secret file and the PATs
+long-lived secrets are only atticd's RS256 secret file and the two org tokens
 (rotation procedures in [`PRODUCTION.md`](PRODUCTION.md)). The cache HMAC
 secret remains the one cross-repo capability (forged Actions-cache
 restore/save for any repo until rotated).
@@ -208,20 +229,38 @@ restore/save for any repo until rotated).
   verified live — §7 gate.*
 - **Boot latency** ~7 s (runner polls ~12.6 s after power-on, serial-verified
   by the e2e harness) — negligible vs. multi-minute jobs.
-- **Per-repo idle cost**: every repo × slot is a warm VM polling, so idle
-  slots across *all* configured repos hold RAM/CPU even when those repos have
-  no jobs — per-repo pinning buys scope at the cost of per-repo headroom
-  (the pre-workstream-B org-wide pool concentrated the same VMs under one
-  budget). `RuntimeMaxSec` recycles idle slots; on-demand booting is a later
-  phase.
-- **Recycling kills a running job**: `RuntimeMaxSec = 8 h` caps a slot's
-  residency and also stops a still-running job at the boundary — accepted,
-  because fresh image/runner config per boot beats unbounded residency (the
-  per-job timeout default, 2 h, must stay well below it).
-- **Attic tokens are 9 h, minted per slot boot**: validity must exceed the 8 h
-  slot budget (register script default `9h`), so a slot's token outlives its
-  residency by at most an hour — scoped to one repo's cache, this is dead
-  weight, not a leverage point.
+- **On-demand: polling latency**: Forgejo v15's jobs API is polling-only (no
+  block-until-job, no webhooks before 17+), so a queued job waits up to
+  `pollInterval` (default 10 s) before the dispatcher starts its unit — plus
+  the cold VM boot (~7 s) and the runner's own poll (~12.6 s after power-on;
+  e2e-verified). Idle cost is ~0 (no warm VMs; only the 64 M dispatcher).
+- **Blocked-waiting ambiguity**: concurrency/`needs:`-held jobs also report
+  `status == "waiting"` (no `ready` on v15), so a handle whose unit has not
+  claimed a job after `claimTimeout` (default 60 s) is treated as blocked and
+  its unit stopped; relaunches are capped in memory (`maxLaunchesPerHandle`).
+  A slow-booting job can be stopped once and relaunched — accepted.
+- **No persistent dispatcher state**: in-memory retry/claim bookkeeping is
+  lost on restart; reconcile is idempotent from systemd unit state + the
+  Forgejo job list + job dirs.
+- **Admission / slice gates**: per-repo `slots`, global `maxConcurrent`,
+  `MemAvailable ≥ minFreeMiB`, and the `fegies-ci-vms.slice` `MemoryMax`
+  ceiling (default Σ slots × (memory + 512 MiB)) cap peak memory — peak, not
+  steady-state.
+- **Hard job cap**: `RuntimeMaxSec = 2h30m` stops a still-running job at the
+  boundary (fresh image/runner config per job beats unbounded residency).
+- **Orphan sweep replaces prune**: the dispatcher DELETEs `fegies-ci-*`
+  ephemeral runners with no live unit/job dir (and removes stale job dirs
+  after `diskGrace`), soft-failing on API errors; 404 counts as success. No
+  ledger, no prune/reset timers.
+- **Attic tokens are 9 h, minted per launch**: validity must exceed the 2h30m
+  `RuntimeMaxSec` (asserted in `modules/pool.nix`: 9h validity > `runtimeMaxSec`), so a job's
+  token outlives its residency by at most ~6.5 h — scoped to one repo's cache,
+  dead weight, not a leverage point.
+- **Raw sparse disks**: per-job disks are `set_len` sparse raw files in
+  `/var/lib/fegies-ci-pool/jobs/<instance>/` (removed by the sweep); no
+  qcow2/`qemu-img` and no `discard=unmap` — guest initrd mkfs ensures a fresh
+  ext4 each launch. Logical caps 40 G + 16 G + 8 G per running job, physical
+  growth = what jobs write.
 - **Mirror size cap**: the pull-through cache is bounded by
   `fegies.ci.nixMirror.maxCacheSize` (default `100G`); nginx evicts
   LRU-style once the cap is reached, and NARs bigger than nginx's temp-file
@@ -229,34 +268,30 @@ restore/save for any repo until rotated).
 - **Attic retention off by default**: atticd never discards by age until
   `fegies.ci.atticCache.retentionPeriod` is set (deliberately unset until
   proven against real CI keep-sets) — attic disk grows with what jobs push.
-- **Housekeeping**: ephemeral runners that never receive a job linger in
-  Forgejo until its own timeout; `fegies-ci-prune.timer` deletes stale entries
-  via `GET/DELETE /api/v1/orgs/fegies/actions/runners/{id}` — driven by the
-  host-side ledger (the list API exposes no registration timestamps, §2),
-  with a name-prefix safety belt (default `fegies-ci-`, covering org-scope
-  `fegies-ci-slot-<n>` and repo-scope `fegies-ci-<repo>-<n>`) and soft-fail
-  on API errors.
-- **Burned start limits self-heal**: a fail-loop (e.g. revoked token) trips
-  `StartLimitBurst` and wedges slots in failed state;
-  `fegies-ci-pool-reset.timer` runs `systemctl reset-failed 'fegies-ci-pool@*'`
-  every 10 min so the pool recovers without a human — while the burst itself
-  keeps the API from being hammered.
+- **Boot / shutdown**: cold VM boot is ~7 s (runner polls ~12.6 s after
+  power-on); graceful powerdown via guest agent (monitor `system_powerdown`),
+  SIGTERM stops qemu within 10 s.
+- **Fail-loop retry**: template units carry no `Restart=` and
+  `StartLimitIntervalSec = 0`; the dispatcher owns relaunch (in-memory
+  `maxLaunchesPerHandle`, default 3) — no reset-failed timer needed.
 
 ## 6. Rollout plan
 
 1. **Smoke test the kernel boundary first**: boot the image, run a trivial
    NixOS VM test inside it, confirm nested KVM acceleration
    (`/dev/kvm` present in guest, QEMU reports KVM, no device-cgroup denials).
-2. Pool prototype: one `fegies-ci-pool@<scratch-repo>.1` slot + scratch repo
-   workflow (`runs-on: nixos-kvm`) doing `echo` + `nix flake check` on a
-   sample flake.
+2. On-demand pool: org dispatcher (`fegies-ci-pool-dispatch`) + per-job
+   template instances (`fegies-ci-pool@<repo>.<handle>`) via the Rust launcher
+   `fegies-ci-run` — implemented (host module, crate, guest handle seed, e2e
+   dispatch leg + launcher assertions).
 3. Cache server on the host + `actions/cache` round-trip: restore/save, then
    verify PR write isolation (PR job cannot read/write the main branch cache).
-4. Scale to N slots; wire the first real workflow (`projectMercury`:
-   `npm run check`/`test`, `dotnet build`/`test` via its flake dev shells).
-5. Later phases: podman-in-VM labels for GitHub-compatible actions; on-demand
-   booting; possible upstream nixpkgs contribution (module support for
-   `one-job`/ephemeral mode).
+4. Scale to real repos (`projectMercury`: `npm run check`/`test`,
+   `dotnet build`/`test` via its flake dev shells) once the live gates in §7
+   pass.
+5. Later phases: podman-in-VM labels for GitHub-compatible actions; possible
+   upstream nixpkgs contribution (module support for `one-job`/ephemeral
+   mode).
 
 Before pointing a real host at the production Forgejo, work through
 [`PRODUCTION.md`](PRODUCTION.md): secrets, host kernel, sizing, on-call
@@ -264,19 +299,32 @@ runbook, rotation, and the residual-risk statement (§4).
 
 ## 7. Status of the Nix implementation
 
-**Verified 2026-12-12/13** (commands run from the repo; nixos-26.11 pin,
-forgejo-runner v13.3.0, live Forgejo v15.0.12):
+**Verified 2026-12-30** (on-demand slices 1–5; nixos-26.11 pin,
+forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
+2026-12-12/13 facts retained below):
 
-- `nix flake check` **green** with **10 checks**:
+- **Rust crate `lib/fegies-ci-dispatch`** (`fegies-ci-run` launcher +
+  `fegies-ci-dispatch` dispatcher): **39 dispatcher + 15 launcher unit/
+  integration tests** green (`cargo test` / flake package build) — label
+  matching, dedupe by handle, admission caps (per-repo / global / memory),
+  stale claim timeout, signal debounce, repo-map miss, orphan/disk sweep,
+  job.json parsing, registration, seed, raw disks, qemu argv.
+- `nix flake check` **green** with **10 checks** (names unchanged):
   - `host-config-wiring` — the all-on host module evaluates to its full
     systemd wiring;
-  - `pool-autostart-wiring` — one want-linked
-    `fegies-ci-pool@<repo>.<n>.service` unit per configured repo × slot
-    (per-repo pool model; systemd does not auto-instantiate templates);
-  - `pool-repo-scoping` — the slot wrapper exports the instance split
-    (repo / numeric slot) plus per-repo credentials, and the register
-    contract straddles both endpoints (org default, repo-scoped when
-    `FEGIES_REPO` is set);
+  - `pool-autostart-wiring` — NO per-instance want-links; template
+    `fegies-ci-pool@` (`ExecStart = fegies-ci-run %i`, no `Restart`,
+    `RuntimeMaxSec = 2h30m`, `MemoryMax = memory + 512M`, `Slice =
+    fegies-ci-vms.slice`, org-scoped `runner-token`/`cache-secret`
+    credentials, no per-repo `runner-token-<repo>`), dispatcher unit
+    `fegies-ci-pool-dispatch` (wantedBy multi-user.target, hardened,
+    `MemoryMax = 64M`, `fegies-ci-dispatch-token` credential),
+    `fegies-ci-vms.slice`, polkit rule; no `fegies-ci-prune` /
+    `fegies-ci-pool-reset` units;
+  - `pool-repo-scoping` — old shell scripts + `modules/prune.nix` gone;
+    rendered dispatcher config carries `org`, `repos = [{name, slots}]`,
+    `jobTemplate` (cacheUrl, attic serverUrl/keyFile/adm/validity, credential
+    *names*);
   - `atticd-roundtrip` — sandbox-safe subset: boots atticd with throwaway
     config/sqlite/storage on loopback, mints a scope-limited token via
     `atticd-atticadm`, creates the per-repo cache, and asserts both sides of
@@ -291,10 +339,12 @@ forgejo-runner v13.3.0, live Forgejo v15.0.12):
     TTLs, negative caching, lock collapse;
   - `direct-kernel-wiring` — the `ci-vm` linkFarm holds exactly the four
     artifacts and `nixos.qcow2` is gone; kernel-params carry `console=ttyS0`
-    + `init=<toplevel>/prepare-root`; the pool unit plumbers the four
-    artifacts as env; the boot script's qemu argv has `-kernel/-initrd/
-    -append`, a read-only lower drive, exactly three `discard=unmap` per-job
-    drives and no bootloader/qcow2-root remnants; system.squashfs is a zstd
+    + `init=<toplevel>/prepare-root`; dispatcher `jobTemplate.image` resolves
+    to the four artifacts; `fegies-ci-run --print-argv` has
+    `-kernel/-initrd/-append`, a read-only raw lower drive, raw per-job drives
+    in the job dir (`upper.raw`/`tmp.raw`/`repo.raw`, no `discard=unmap`, no
+    qcow2/`qemu-img`), `-fw_cfg …file=<jobdir>/seed.json`, ga/monitor sockets
+    in the job dir (`ga.sock`, `monitor.sock`); system.squashfs is a zstd
     squashfs;
   - `ci-vm-stage2-kernel-free` — walks the squashfs builder's manifest
     (**641 store paths** for this pin), zero kernel/initrd matches;
@@ -304,54 +354,50 @@ forgejo-runner v13.3.0, live Forgejo v15.0.12):
     `boot.extraModprobeConfig`, the boot-blocking
     `fegies-ci-nested-kvm-check.service` oneshot exists (Type=oneshot,
     RemainAfterExit, wantedBy/before multi-user.target), the pool template
-    `requires`+orders after it — and with nestedKvm OFF the pool template
-    stays free of the dependency (the option stands alone);
+    and dispatcher `require`+order after it — and with nestedKvm OFF stays
+    free of the dependency (the option stands alone);
   - `ci-vm-nested-kvm-guest` — with
     `fegies.ci.runnerVm.nestedKvmHostPassthrough` (default `true`): BOTH
     nested option lines are in the appliance's `boot.extraModprobeConfig`
     AND the built initrd's `/etc/modprobe.d/nixos.conf` (unpacked from the
     ci-vm initrd artifact — this pin's initrd copies the real root's
-    modprobe file in, there is no `boot.initrd.extraModprobeConfig`), and
-    the `fegies-ci: nested-kvm status:` journal marker appears exactly
-    once in the runner unit's ExecStartPre (never in its ExecStart).
-- **60 unittest green, 2 environmental skips** (62 collected; `nix develop -c python3 -m
-  unittest discover -s tests -v`): the stdlib-only mock of the Forgejo
-  v15.0.12 Actions API + script contracts — register (org and repo scope,
-  attic seed fields, minimal pattern-scoped grants), prune policy (incl. the
-  widened default name prefix and soft-fail), the push-hook semantics (PR
-  skip, `timeout 300`, never-fail), the nested-KVM check-script decision
-  table (`FEGIES_SYS_ROOT`/`FEGIES_DEV_KVM` stubs), bash-syntax/shellcheck,
-  and the nginx mirror runtime behavior.
-- `nix build .#ci-vm` yields the **4-artifact linkFarm**:
-  `system.squashfs` (zstd, **405 MiB** — cut from the **stage-2 tree**: a
-  transitive walk of the diet toplevel's `init`/`etc`/`system-path` trees
-  plus the store paths they reference — NOT the drv closure), `kernel`
-  (bzImage, 14 MiB), `initrd` (27 MiB, carries the whole appliance module
-  set) and `kernel-params` (`console=ttyS0 … init=<toplevel>/prepare-root`).
-  No bootloader; `boot.growPartition` is moot without a root disk.
-- The e2e harness behind `nix run .#e2e` is **green** (E2E PASS, **~83 s
-  wall**, boot ~7 s): builds the image, boots it under KVM in its own nix
-  sandbox (auto-falls back from `direct` when the calling shell cannot open
-  `/dev/kvm`), drives `lib/fegies-ci-register.sh` against the mock Forgejo,
-  boots the guest via `lib/fegies-ci-boot.sh` (direct kernel:
-  `-kernel/-initrd/-append`), and asserts the full chain. Serial evidence:
-  the squashfs lower mounted at `/nix-ro` + the ext4 upper at `/nix-rt`,
-  overlay root assembly ("Find NixOS closure"), the runner polling ~12.6 s
-  after power-on; plus the guest-agent chardev pair, the loopback
-  cache-server bind line, graceful ACPI powerdown (guest journal decoded
-  offline from the overlay proves systemd went down cleanly) and the SIGTERM
-  kill path (qemu gone in ≤1 s).
+    modprobe file in, there is no `boot.initrd.extraModprobeConfig`), the
+    `fegies-ci: nested-kvm status:` journal marker appears exactly once in
+    the runner unit's ExecStartPre (never in its ExecStart), and the runner
+    script is handle-aware (`one-job --handle "$HANDLE" --wait --config`,
+    legacy `--wait` fallback when the seed has no handle).
+- **44 unittest green, 1 environmental skip** (45 collected;
+  `nix develop -c python3 -m unittest discover -s tests -v`): the stdlib-only
+  mock of the Forgejo v15.0.12 Actions API (**jobs list** labels superset +
+  `:backend` strip, `null` empty, repo map `/orgs/{org}/repos`, `/_inspect/*
+  jobs/repos` + state-file persistence) and the remaining script contracts
+  (push-hook semantics: PR skip, `timeout 300`, never-fail; nested-KVM
+  check-script decision table; bash-syntax/shellcheck) and nginx mirror
+  runtime behavior. Register/prune/ledger contract tests moved to the crate
+  tests; host `register`/`boot`/`prune` scripts and `modules/prune.nix` are
+  deleted.
+- **e2e harness green** (`nix run .#e2e`, **E2E PASS, ~83 s wall**, boot
+  ~7 s): builds image + `fegies-ci-dispatch` package, drives a **dispatch
+  leg** against the mock (waiting job row with handle/repo_id/runs_on
+  returned by the org jobs list label filter + repo map resolves it),
+  materialises the per-run job dir/job.json, invokes `fegies-ci-run
+  <repo>.<handle>` (org-scoped ephemeral runner registration
+  `fegies-ci-<repo>-<handle>`, seed.json 0600 with `handle` and guest-view
+  `forgejo_url`, `runner.id`, raw sparse disks), boots the guest via direct
+  kernel, asserts the runner polls `/api/actions/`, the guest journal
+  carries the `fegies-ci: seed handle=<h>` marker, guest-agent socket under
+  the job dir, graceful monitor `system_powerdown`, and SIGTERM kill path
+  (second job dir). Serial evidence: squashfs lower `/nix-ro` + ext4 upper
+  `/nix-rt`, overlay root assembly, runner polls ~12.6 s after power-on,
+  loopback cache-server bind, offline journal decode proves clean shutdown.
 - attic's `restrict_host` compares the **raw `Host` header byte-for-byte**
   against `allowed-hosts` (verified against attic's source at the pin's
   vendored commit) — entries must spell host AND port exactly like the client
   (`127.0.0.1:4130` host, `10.0.2.2:4130` guests); `api-endpoint` is
   deliberately unset so atticd synthesizes it from the (allowed) Host header.
-- Repo-scoped registration verified against the live v15.0.12 swagger
-  (operationId `registerRepoRunner`, same `RegisterRunnerResponse` shape as
-  the org endpoint — §2).
-- Runner CLI flags verified against v13.3.0: `one-job --wait` ("waits until
-  task has been assigned" — idle slots poll until Forgejo offers a job) and
-  the global `--config`/`-c`.
+- Runner CLI flags verified against v13.3.0: `one-job --wait` and the global
+  `--config`/`-c`; `one-job --handle <h>` relies on Forgejo ≥15
+  `FetchSingleTask` (live gate below).
 - The live instance (**v15.0.12**) satisfies the ephemeral requirement
   (`ephemeral: true` at registration, §2).
 - `cache.secret_url` **requires a `file:` URL**: runner 13.x fails on a bare
@@ -366,12 +412,20 @@ forgejo-runner v13.3.0, live Forgejo v15.0.12):
   value.
 - The runner *list* API shape as recorded in §2 (bare array +
   `X-Total-Count`, no registration timestamps) matches the live v15.0.12
-  swagger — hence the host-side ledger
-  (`/var/lib/fegies-ci-pool/registered-runners`).
+  swagger — the dispatcher's orphan sweep works without a ledger.
 
 **Still to verify live** — the true gates before production use (per-host
 prerequisites: [`PRODUCTION.md`](PRODUCTION.md)):
 
+- **On-demand pool gates (against Forgejo 15.0.14)**:
+  - token scope accepted for `GET /orgs/{org}/actions/runners/jobs`
+    (`read:organization`/`read:repository` — pin exact minimal scope);
+  - `one-job --handle` via `FetchSingleTask` RPC on 15.0.14 (fallback
+    `--wait` + claim timeout);
+  - response shape: `repo_id`, `handle`, `status == "waiting"` for
+    concurrency-held jobs, `null` when empty;
+  - `DELETE` of ephemeral org runners with the org token scope;
+  - `GET /orgs/{org}/repos` pagination/fields for the repo map.
 - **Flake-registry `github:` fetch interception**: the mirror's optional
   registry vhost serves only the registry JSON (`mirrorFlakeRegistry`,
   default off); the `github:` fetches its entries reference still leave the
@@ -383,29 +437,15 @@ prerequisites: [`PRODUCTION.md`](PRODUCTION.md)):
   on. Vendor-appropriate host config (corrected from the earlier
   Intel-only assumption): this fleet's dev box is **AMD** — `/sys/module/
   kvm_amd/parameters/nested` = `1` verified 2026-12-13 — while Intel hosts
-  need `kvm-intel nested=1`. `fegies.ci.nestedKvm.enable = true` now writes
-  both option lines declaratively (`host.attr`-level, reboots/kernel-update
-  safe: the vendor-mismatching line is inert) and installs a boot-time
-  check (`fegies-ci-nested-kvm-check.service`, oneshot; pool slots `require`
-  it) whose failure journal carries the hypercall reload remedy
-  (`modprobe -r kvm_amd kvm; modprobe kvm_amd nested=1` — or reboot after
-  configuring the options; the eval-time guard cannot catch a module loaded
-  before the options landed). **Verified by e2e marker presence**: every
-  guest boot journal now carries
-  `fegies-ci: nested-kvm status: dev-kvm=… kvm-intel-nested=… kvm-amd-nested=…`
-  (the harness asserts the line, not the hardware-dependent values).
-  **The full live gate is still pending**: an actual L3 nixos-VM test
-  inside a job VM (L2 `-cpu host` run, `/dev/kvm` visible in the guest, no
-  device-cgroup denials).
+  need `kvm-intel nested=1`. `fegies.ci.nestedKvm.enable = true` writes
+  both option lines declaratively and installs a boot-time check
+  (`fegies-ci-nested-kvm-check.service`, oneshot; pool template + dispatcher
+  `require` it). **Verified by e2e marker presence**; **the full live gate is
+  still pending**: an actual L3 nixos-VM test inside a job VM (L2 `-cpu
+  host` run, `/dev/kvm` visible in the guest, no device-cgroup denials).
 - **Real `actions/cache` round trip** against the host cache server:
   restore/save hit/miss *and* PR write isolation (fork-PR cache writes
   namespaced away from the base branch).
-- **Registration token scopes with a real PAT**: `write:action` vs
-  `write:organization` for the repo-scoped `POST /repos/{owner}/{repo}/
-  actions/runners` (the module's `TODO(verify)`).
-- **Real Forgejo register status code**: the swagger documents **201**, the
-  mock answers 200 — our scripts accept *any* 2xx, so this is a formality to
-  confirm on the live instance, not a code-path risk.
 - **Podman labels phase** (rootful Podman in-VM for `docker://` actions — the
   §6 "Later phases" item) — not implemented in any form yet.
 

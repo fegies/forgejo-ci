@@ -2,14 +2,19 @@
 """Mock Forgejo (Actions) server for the fegies-ci test harness.
 
 Emulates the subset of the Forgejo v15.0.12 HTTP API that the fegies-ci
-pool (`fegies-ci-pool@<slot>`, lib/fegies-ci-*.sh) and an ephemeral
-`forgejo-runner` talk to:
+on-demand pool dispatcher (`fegies-ci-dispatch`), the per-job launcher
+(`fegies-ci-run`) and an ephemeral `forgejo-runner` talk to:
 
     GET    /api/v1/version
     POST   /api/v1/orgs/{org}/actions/runners          register runner (org)
     GET    /api/v1/orgs/{org}/actions/runners          paginated list
     GET    /api/v1/orgs/{org}/actions/runners/{id}     get one runner
     DELETE /api/v1/orgs/{org}/actions/runners/{id}     deregister
+    GET    /api/v1/orgs/{org}/actions/runners/jobs     queued job rows
+                                                       (?labels=a,b filter)
+    GET    /api/v1/orgs/{org}/repos                    org repo list (repo map)
+    GET    /api/v1/repos/{owner}/{repo}/actions/runners/jobs
+                                                       same job list, repo alias
     POST   /api/v1/repos/{owner}/{repo}/actions/runners
                                                        register runner (repo
                                                        scope, Forgejo ≥ v15
@@ -20,10 +25,33 @@ pool (`fegies-ci-pool@<slot>`, lib/fegies-ci-*.sh) and an ephemeral
                                                        polling (FetchTask etc.)
     GET    /_inspect/requests                          recorded requests
     GET    /_inspect/runners                           registry snapshot
+    GET    /_inspect/jobs                              queued-jobs snapshot
+    POST   /_inspect/jobs                              enqueue jobs for tests
+    GET    /_inspect/repos                             org repos snapshot
+    POST   /_inspect/repos                             (re)set the org repos
     POST   /_inspect/reset                             clear state
 
 (/_inspect/* is the harness's own side-channel: its traffic is deliberately
  NOT recorded in the request log, and reset empties it completely.)
+
+Jobs list (`GET /api/v1/orgs/{org}/actions/runners/jobs`):
+  * Query `labels` is a comma-separated label list; a job row matches when its
+    `runs_on` is a SUPERSET of the requested labels (comparison strips any
+    `:backend` suffix, like the dispatcher's label matching). No `labels`
+    param ⇒ every queued row.
+  * Response shape: a BARE JSON ARRAY of `{id, attempt, handle, repo_id,
+    runs_on, status, task_id}`. When no row matches, the mock returns the JSON
+    literal `null` (content-type application/json), mirroring Forgejo v15's
+    null-empty list behaviour (the dispatcher tolerates both `null` and `[]`).
+  * Rows are seeded through `POST /_inspect/jobs` (body: a job object, or a
+    list of job objects, or `{"jobs": [...]}`); defaults fill the missing
+    `attempt` (1), `runs_on` ([]), `status` ("waiting"), `task_id` (0), and
+    `handle` is generated when absent. `GET /_inspect/jobs` returns the
+    seeded rows.
+  * Org repos (for the dispatcher's repo_id → name map): `POST /_inspect/repos`
+    with a list of `{id, name}` (or `{"repos": [...]}`); `GET
+    /api/v1/orgs/{org}/repos` serves them as a bare array with
+    `X-Total-Count` + `Link` pagination (`page`/`limit`, `per_page` alias).
 
 Python 3 standard library only.
 
@@ -62,9 +90,14 @@ Documented contract deviations (deliberate, see tests/ docstrings too):
     body (swagger shows 400 → error; Gitea uses 422 for validation in
     practice, GitHub for token/ephemeral shape too).
   * Auth is enforced only on register POST; reads/deletes stay open so
-    the pruner can be exercised without permission plumbing (the
-    Authorization header is still recorded and inspectable).
-  * The {org} segment is not modelled; any value is accepted.
+    the dispatcher / launcher can be exercised without permission plumbing
+    (the Authorization header is still recorded and inspectable).
+  * The {org} segment (and the repo {owner}/{repo} segments on the repo-scoped
+    alias routes) is not modelled; any value is accepted. Repo-scoped
+    `actions/runners/jobs` ignores the repo segment and serves the same
+    queued-job list as the org route.
+  * The jobs list returns `null` (not `[]`) when nothing matches — Forgejo
+    returns null for an empty list; dispatcher tests pin tolerance of both.
 
 The /api/actions/* endpoints reply 200 with Content-Type
 "application/proto" and an EMPTY body for every POST: an empty response
@@ -73,9 +106,10 @@ deserializes as an empty anypb message, which forgejo-runner reads as
 token connects and polls forever without a real Forgejo.
 
 State: registry {id -> runner} with monotonically increasing ids, uuid4
-uuids and 40-hex-char tokens, plus a request log. With --state-file the
-registry, the id counter and the request log are persisted after every
-mutation and resumed on startup. `--port 0` binds an ephemeral port;
+uuids and 40-hex-char tokens, the seeded queued jobs, the org repo map and a
+request log. With --state-file the registry, the id counter, jobs, repos and
+the request log are persisted after every mutation and resumed on startup.
+`--port 0` binds an ephemeral port;
 the chosen "listening on ..." line is always printed to stdout so a
 parent process can discover the port.
 
@@ -132,6 +166,8 @@ class MockState:
         self.state_file = state_file
         self.quiet = quiet
         self.runners: dict[int, dict] = {}
+        self.jobs: list[dict] = []            # seeded queued jobs (fixtures)
+        self.repos: list[dict] = []           # org repo map rows {id, name}
         self.requests: list[dict] = []
         self.next_id = 1
         if state_file and os.path.exists(state_file):
@@ -158,10 +194,15 @@ class MockState:
                                    max(self.runners, default=0) + 1)
             except ValueError:
                 self.next_id = max(self.runners, default=0) + 1
+            jobs = raw.get("jobs", [])
+            self.jobs = [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else []
+            repos = raw.get("repos", [])
+            self.repos = [r for r in repos if isinstance(r, dict)] if isinstance(repos, list) else []
             loaded = raw.get("requests", [])
             self.requests = loaded if isinstance(loaded, list) else []
         self.note(f"resumed state from {self.state_file}: "
-                  f"{len(self.runners)} runners, {len(self.requests)} requests")
+                  f"{len(self.runners)} runners, {len(self.jobs)} jobs, "
+                  f"{len(self.repos)} repos, {len(self.requests)} requests")
 
     def save(self) -> None:
         """Persist registry + log. Atomic; callers may hold the lock (RLock)."""
@@ -172,6 +213,8 @@ class MockState:
                 "version": STATE_VERSION,
                 "next_id": self.next_id,
                 "runners": [self.runners[k] for k in sorted(self.runners)],
+                "jobs": list(self.jobs),
+                "repos": list(self.repos),
                 "requests": self.requests[-MAX_LOG_ENTRIES:],
             }
         parent = os.path.dirname(self.state_file)
@@ -211,11 +254,48 @@ class MockState:
             return True
 
     def reset(self) -> None:
-        """Clear registry + request log (ids keep growing: monotonic)."""
+        """Clear registry + jobs + repos + request log (ids keep growing)."""
         with self.lock:
             self.runners.clear()
+            self.jobs.clear()
+            self.repos.clear()
             self.requests.clear()
             self.save()
+
+    def enqueue_jobs(self, items: list[dict]) -> list[dict]:
+        """Append queued job rows (fixtures for the dispatcher)."""
+        out = []
+        with self.lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("job row must be a JSON object")
+                row = {
+                    "id": int(item.get("id", len(self.jobs) + 1)),
+                    "attempt": int(item.get("attempt", 1)),
+                    "handle": str(item.get("handle", "") or uuid.uuid4()),
+                    "repo_id": int(item.get("repo_id", 0)),
+                    "runs_on": list(item.get("runs_on") or []),
+                    "status": str(item.get("status", "waiting")),
+                    "task_id": int(item.get("task_id", 0)),
+                }
+                self.jobs.append(row)
+                out.append(dict(row))
+            self.save()
+            return out
+
+    def set_repos(self, items: list[dict]) -> list[dict]:
+        """Replace the org repo map rows {id, name}."""
+        rows = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("repo row must be a JSON object")
+            if "id" not in item or "name" not in item:
+                raise ValueError("repo row needs id and name")
+            rows.append({"id": int(item["id"]), "name": str(item["name"])})
+        with self.lock:
+            self.repos = rows
+            self.save()
+            return list(rows)
 
     def log_request(self, entry: dict) -> None:
         with self.lock:
@@ -253,8 +333,23 @@ class MockState:
 
 _RUNNERS_ITEM_RE = re.compile(r"\A/api/v1/orgs/([^/]+)/actions/runners/([^/]+)\Z")
 _RUNNERS_COLL_RE = re.compile(r"\A/api/v1/orgs/([^/]+)/actions/runners\Z")
+_JOBS_COLL_RE = re.compile(r"\A/api/v1/orgs/([^/]+)/actions/runners/jobs\Z")
+_REPO_JOBS_COLL_RE = re.compile(
+    r"\A/api/v1/repos/([^/]+)/([^/]+)/actions/runners/jobs\Z")
+_REPOS_COLL_RE = re.compile(r"\A/api/v1/orgs/([^/]+)/repos\Z")
 _REPO_RUNNERS_COLL_RE = re.compile(
     r"\A/api/v1/repos/([^/]+)/([^/]+)/actions/runners\Z")
+
+
+def _bare_label(label: str) -> str:
+    """Strip a `:backend` suffix (mirrors the dispatcher's label matching)."""
+    return label.split(":", 1)[0].strip()
+
+
+def job_rows_match_labels(row: dict, wanted: list[str]) -> bool:
+    """A row matches when its runs_on is a SUPERSET of the wanted labels."""
+    runs_on = {_bare_label(str(l)) for l in (row.get("runs_on") or [])}
+    return all(_bare_label(w) in runs_on for w in wanted)
 
 
 class MockForgejoHandler(BaseHTTPRequestHandler):
@@ -370,6 +465,14 @@ class MockForgejoHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"version": FORGEJO_VERSION})
             return self._method_not_allowed("GET")
 
+        # Jobs list must be matched BEFORE the generic runners collection
+        # (the jobs path sits under the same prefix).
+        m = _JOBS_COLL_RE.match(path) or _REPO_JOBS_COLL_RE.match(path)
+        if m:
+            if method in ("GET", "HEAD"):
+                return self._list_jobs(query)
+            return self._method_not_allowed("GET")
+
         m = _RUNNERS_COLL_RE.match(path)
         if m:
             if method == "POST":
@@ -377,6 +480,12 @@ class MockForgejoHandler(BaseHTTPRequestHandler):
             if method in ("GET", "HEAD"):
                 return self._list_runners(path, query)
             return self._method_not_allowed("GET, POST")
+
+        m = _REPOS_COLL_RE.match(path)
+        if m:
+            if method in ("GET", "HEAD"):
+                return self._list_repos(path, query)
+            return self._method_not_allowed("GET")
 
         m = _REPO_RUNNERS_COLL_RE.match(path)
         if m:
@@ -415,6 +524,50 @@ class MockForgejoHandler(BaseHTTPRequestHandler):
                             for k in sorted(self.state.runners)]
                 return self._send_json(200, snap)
             return self._method_not_allowed("GET")
+
+        if path == "/_inspect/jobs":
+            if method in ("GET", "HEAD"):
+                with self.state.lock:
+                    return self._send_json(200, [dict(j) for j in self.state.jobs])
+            if method == "POST":
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    return self._error(422, "invalid jobs payload: body must be JSON")
+                if isinstance(payload, dict) and "jobs" in payload:
+                    payload = payload["jobs"]
+                if isinstance(payload, dict):
+                    payload = [payload]
+                if not isinstance(payload, list):
+                    return self._error(422, "invalid jobs payload: expected a job object or list")
+                try:
+                    rows = self.state.enqueue_jobs(payload)
+                except (TypeError, ValueError) as exc:
+                    return self._error(422, f"invalid jobs payload: {exc}")
+                return self._send_json(200, rows)
+            return self._method_not_allowed("GET, POST")
+
+        if path == "/_inspect/repos":
+            if method in ("GET", "HEAD"):
+                with self.state.lock:
+                    return self._send_json(200, [dict(r) for r in self.state.repos])
+            if method == "POST":
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    return self._error(422, "invalid repos payload: body must be JSON")
+                if isinstance(payload, dict) and "repos" in payload:
+                    payload = payload["repos"]
+                if isinstance(payload, dict):
+                    payload = [payload]
+                if not isinstance(payload, list):
+                    return self._error(422, "invalid repos payload: expected a list")
+                try:
+                    rows = self.state.set_repos(payload)
+                except (TypeError, ValueError) as exc:
+                    return self._error(422, f"invalid repos payload: {exc}")
+                return self._send_json(200, rows)
+            return self._method_not_allowed("GET, POST")
 
         if path == "/_inspect/reset":
             if method == "POST":
@@ -506,6 +659,47 @@ class MockForgejoHandler(BaseHTTPRequestHandler):
             parts = urlsplit(self.path)
             qsl = [(k, v) for (k, v) in parse_qsl(parts.query)
                    if k != "page"]
+            qsl.append(("page", str(page + 1)))
+            headers["Link"] = f'<{self._base_url()}{parts.path}?{urlencode(qsl)}>; rel="next"'
+        return self._send_json(200, entries, headers)
+
+    def _list_jobs(self, query: dict[str, str]) -> None:
+        """GET .../actions/runners/jobs?labels=<comma list>.
+
+        Forgejo v15 returns a bare array, or `null` when the (possibly
+        filtered) list is empty. No `labels` param ⇒ every seeded row.
+        """
+        labels_raw = query.get("labels")
+        wanted = [l.strip() for l in labels_raw.split(",") if l.strip()] if labels_raw else []
+        with self.state.lock:
+            rows = [dict(j) for j in self.state.jobs
+                    if job_rows_match_labels(j, wanted)]
+        if not rows:
+            # Forgejo's null-empty list behaviour (dispatcher tolerates it).
+            return self._send(200, b"null", "application/json")
+        return self._send_json(200, rows)
+
+    def _list_repos(self, path: str, query: dict[str, str]) -> None:
+        with self.state.lock:
+            repos = [dict(r) for r in self.state.repos]
+        total = len(repos)
+        size_raw = query.get("limit", query.get("per_page"))
+        page_raw = query.get("page")
+        try:
+            page = max(1, int(page_raw)) if page_raw else 1
+        except ValueError:
+            page = 1
+        try:
+            size = int(size_raw) if size_raw is not None else DEFAULT_PAGE_SIZE
+        except ValueError:
+            size = DEFAULT_PAGE_SIZE
+        size = max(0, min(size, MAX_PAGE_SIZE))
+        start = (page - 1) * size
+        entries = repos[start:start + size]
+        headers = {"X-Total-Count": str(total)}
+        if start + size < total:
+            parts = urlsplit(self.path)
+            qsl = [(k, v) for (k, v) in parse_qsl(parts.query) if k != "page"]
             qsl.append(("page", str(page + 1)))
             headers["Link"] = f'<{self._base_url()}{parts.path}?{urlencode(qsl)}>; rel="next"'
         return self._send_json(200, entries, headers)

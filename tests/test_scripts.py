@@ -1,55 +1,36 @@
 from __future__ import annotations
 
-# Script-contract tests for the host-side shell scripts:
+# Script-contract tests for the remaining host/guest shell scripts:
 #
-#   lib/fegies-ci-register.sh     register ONE ephemeral runner (org- or
-#                                 repo-scoped per WORKSTREAM B), write the
-#                                 seed JSON (fw_cfg input for the VM) incl.
-#                                 optional attic fields, mint the attic
-#                                 token, update the ledger
-#   lib/fegies-ci-prune.sh        remove stale runners + compact the ledger
-#   lib/fegies-ci-nix-push-hook.sh  guest post-build-hook push contract
-#                                 (WORKSTREAM B)
+#   lib/fegies-ci-nix-push-hook.sh     guest post-build-hook push contract
+#                                      (WORKSTREAM B)
+#   lib/fegies-ci-nested-kvm-check.sh  host nested-KVM boot oneshot decision table
 #
-# These scripts are developed in a parallel worktree; when they are not in
-# tree, every script test SKIPS with "lib/fegies-ci-*.sh not in tree yet"
-# (the suite still passes here, and runs fully where the whole tree is
-# checked out - CI). When present, each script is executed as a subprocess
-# (`bash <script>`) against the mock Forgejo server from tests/mock_forgejo.py,
-# with os.environ["PATH"] passed through: the devShell / nix flake check
-# environment guarantees curl + jq on PATH, everything else comes from the
-# sandbox environment.
+# The old host-side scripts — lib/fegies-ci-register.sh, lib/fegies-ci-boot.sh
+# and lib/fegies-ci-prune.sh — were replaced by the Rust crate
+# lib/fegies-ci-dispatch (`fegies-ci-run` per-job launcher, `fegies-ci-dispatch`
+# org jobs-list dispatcher loop). Their contract tests (register/prune/ledger,
+# repo-scoped registration, attic seed/mint shape, orphan pruning) now live in
+# the crate's own unit/integration tests (lib/fegies-ci-dispatch/tests/*.rs,
+# run via `cargo test` / the flake's package build) and against the mock in
+# tests/test_rest.py for the mock's jobs/repos endpoints.
 #
-# Contract being pinned (do not weaken these tests without updating the
-# script contract in the same change):
+# When a script is not in tree, its tests SKIP with "lib/fegies-ci-*.sh not in
+# tree yet" (the suite still passes here, and runs fully where the whole tree
+# is checked out - CI). When present, each script is executed as a subprocess
+# (`bash <script>`) with os.environ["PATH"] passed through: the devShell /
+# nix flake check environment guarantees the tools on PATH, everything else
+# comes from the sandbox environment.
 #
-#   register env: FEGIES_FORGEJO_URL (required), FEGIES_ORG (default
-#   "fegies"), FEGIES_REPO (optional — repo-scoped registration, default
-#   off), FEGIES_SLOT (required, ^[0-9]+$), FEGIES_SLOT_INSTANCE (default
-#   "$FEGIES_SLOT" — the ledger's third column), FEGIES_RUNNER_NAME
-#   (default "fegies-ci-slot-$FEGIES_SLOT" org / "fegies-ci-$FEGIES_REPO-
-#   $FEGIES_SLOT" repo), FEGIES_RUNNER_TOKEN_FILE (default
-#   "$CREDENTIALS_DIRECTORY/runner-token"),
-#   FEGIES_CACHE_SECRET_FILE (default "$CREDENTIALS_DIRECTORY/cache-secret"),
-#   FEGIES_CACHE_URL (default "http://10.0.2.2:4127/"),
-#   FEGIES_SEED_OUT (default "/run/fegies-ci-pool/seed-$slot.json"; parent
-#   auto-created, file chmod 600), FEGIES_LEDGER_FILE (default
-#   "/var/lib/fegies-ci-pool/registered-runners"; parent auto-created).
-#   Writes seed JSON with keys forgejo_url, uuid, token, cache_url,
-#   cache_secret (plus nix_cache_url/token/name/public_key, all-or-nothing,
-#   only with repo scope + fully configured attic); appends
-#   "<id> <epoch> <slot-instance>" to the ledger; prints a one-line
-#   summary; exit 0 on success. Errors (missing URL, non-digit slot,
-#   unreachable server, HTTP 401) exit non-zero with diagnostics on stderr.
+#   push hook env: GITHUB_EVENT_NAME / FORGEJO_EVENT_NAME (pull_request skips
+#   the push), FEGIES_ATTIC_CACHE / FEGIES_ATTIC_SERVER_URL /
+#   FEGIES_ATTIC_TOKEN (missing ⇒ silent no-op), OUT_PATHS (space-separated
+#   store paths pushed via xargs under `timeout 300 attic push --no-closure
+#   <cache> ...`); a failed push logs a warning and never fails the build.
 #
-#   prune env: FEGIES_FORGEJO_URL, FEGIES_ORG (default "fegies"),
-#   FEGIES_RUNNER_TOKEN_FILE, FEGIES_NAME_PREFIX (default "fegies-ci-" —
-#   covers both "fegies-ci-slot-<n>" and "fegies-ci-<repo>-<n>" names,
-#   WORKSTREAM B), FEGIES_MAX_AGE (default "24h"; ^[0-9]+[smhd]$),
-#   FEGIES_LEDGER_FILE, FEGIES_KEEP_LEDGER (default 500). Deletes stale
-#   ledger entries whose remote runner still exists (404-as-success),
-#   compacts the ledger to the last KEEP_LEDGER lines, and ALWAYS exits 0
-#   (soft-fail with a stderr warning when the server is unreachable).
+#   nested-kvm check env knobs (tests only): FEGIES_SYS_ROOT (sysfs root
+#   stub) and FEGIES_DEV_KVM (device node to probe). Real host default env is
+#   left unstubbed by the knobs (see the test).
 #
 # tests/README note: run everything via
 #   nix develop -c python3 -m unittest discover -s tests -v
@@ -67,662 +48,21 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from support import (MockServerTest, REPO_ROOT, closed_port,  # noqa: E402
-                     free_port, lib_script, run_lib_script, scratch_dir,
+from support import (REPO_ROOT, free_port,  # noqa: E402
+                     lib_script, run_lib_script, scratch_dir,
                      script_env, write_file)
 
-REGISTER_PATH = "/api/v1/orgs/fegies/actions/runners"
-
-REGISTER_NAME = "fegies-ci-register.sh"
-PRUNE_NAME = "fegies-ci-prune.sh"
-REGISTER_SCRIPT = lib_script(REGISTER_NAME)
-PRUNE_SCRIPT = lib_script(PRUNE_NAME)
-
-SUITE_TOKEN = "script-suite-token"
-CACHE_SECRET = "cache-secret-hmac"          # written WITHOUT a trailing \n
-DEFAULT_CACHE_URL = "http://10.0.2.2:4127/"
-DEFAULT_NAME_PREFIX = "fegies-ci-slot-"
-
-NOW = int(time.time())
-AGED = NOW - 48 * 3600                      # beyond the default 24h window
-EPOCH_TOLERANCE = 300
-
-MISSING_TREE_MSG = "lib/fegies-ci-*.sh not in tree yet"
-_OMIT = object()                            # sentinel: leave env var unset
-
-_HAVE_REGISTER = os.path.exists(REGISTER_SCRIPT)
-_HAVE_PRUNE = os.path.exists(PRUNE_SCRIPT)
-
-
-# --------------------------------------------------------------------------- #
-# Shared base
-# --------------------------------------------------------------------------- #
-
-
-class ScriptContractsBase(MockServerTest):
-    """Mock gateway + helpers shared by the register and prune suites."""
-
-    MOCK_KWARGS = {"token": SUITE_TOKEN}
-
-    def _register_rest(self, name: str) -> int:
-        """Register a runner the way the pool would (prune fixtures)."""
-        status, _, raw = self.mock.send_json(
-            "POST", REGISTER_PATH, {"name": name, "ephemeral": True},
-            headers={"Authorization": f"token {SUITE_TOKEN}"})
-        self.assertEqual(status, 200, raw)
-        return int(json.loads(raw)["id"])
-
-    def _delete_paths(self) -> list[str]:
-        return [e["path"] for e in self.mock.logged()
-                if e["method"] == "DELETE"]
-
-    def _ledger_lines(self, path: str) -> list[str]:
-        if not os.path.exists(path):
-            return []
-        with open(path, encoding="utf-8") as fh:
-            return [line for line in fh.read().splitlines() if line.strip()]
-
-    @staticmethod
-    def _make_creds(tmp: str, token: str = SUITE_TOKEN) -> str:
-        """Populate $CREDENTIALS_DIRECTORY with runner-token + cache-secret.
-
-        Returns the directory itself (contract default:
-        "$CREDENTIALS_DIRECTORY/runner-token" and ".../cache-secret").
-        The token file has a TRAILING NEWLINE on purpose: `$(<file)` style
-        reads trim whitespace, and the mock must observe the trimmed token.
-        The cache secret has no newline so the seed copy is unambiguous."""
-        directory = os.path.join(tmp, "cred")
-        write_file(os.path.join(directory, "runner-token"), token + "\n")
-        write_file(os.path.join(directory, "cache-secret"), CACHE_SECRET)
-        return directory
-
-
-# --------------------------------------------------------------------------- #
-# register.sh contract
-# --------------------------------------------------------------------------- #
-
-
-class RegisterContractTests(ScriptContractsBase):
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_happy_path_with_defaults_writes_seed_and_ledger(self):
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp)  # token received WITH trailing newline
-        seed_path = os.path.join(tmp, "created", "by", "script", "seed-3.json")
-        ledger_path = os.path.join(tmp, "also-created", "registered-runners")
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_FORGEJO_URL": self.mock.base_url,
-            "FEGIES_SLOT": "3",
-            # FEGIES_ORG, FEGIES_RUNNER_NAME, FEGIES_CACHE_URL,
-            # FEGIES_RUNNER_TOKEN_FILE, FEGIES_CACHE_SECRET_FILE: defaults.
-            "FEGIES_SEED_OUT": seed_path,       # parents do not exist yet
-            "FEGIES_LEDGER_FILE": ledger_path,  # parents do not exist yet
-        })
-
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        # Contract: "prints a one-line summary"; the stream is not pinned,
-        # so count non-empty lines across stdout+stderr combined.
-        summary = [line for line in
-                   f"{proc.stdout}\n{proc.stderr}".splitlines() if line.strip()]
-        self.assertEqual(len(summary), 1, context)
-
-        # -- seed JSON -------------------------------------------------------
-        with open(seed_path, encoding="utf-8") as fh:
-            seed = json.load(fh)                     # valid JSON
-        for key in ("forgejo_url", "uuid", "token", "cache_url",
-                    "cache_secret"):
-            self.assertIn(key, seed, f"seed missing {key!r}: {seed!r}")
-        self.assertEqual(seed["forgejo_url"], self.mock.base_url)
-        self.assertEqual(seed["cache_url"], DEFAULT_CACHE_URL)
-        self.assertEqual(seed["cache_secret"], CACHE_SECRET)
-        self.assertEqual(os.stat(seed_path).st_mode & 0o777, 0o600)
-
-        # -- what the mock saw -------------------------------------------------
-        registry = self.mock.registered()
-        self.assertEqual(len(registry), 1)
-        runner = registry[0]
-        self.assertEqual(runner["name"], "fegies-ci-slot-3")   # default name
-        self.assertTrue(runner["ephemeral"])
-        self.assertEqual(seed["uuid"], runner["uuid"])
-        self.assertEqual(seed["token"], runner["token"])
-        register_posts = [e for e in self.mock.logged()
-                          if e["method"] == "POST" and
-                          e["path"] == REGISTER_PATH]
-        self.assertEqual(len(register_posts), 1)
-        # header used the TRIMMED token (no trailing newline)
-        self.assertEqual(register_posts[0]["auth"], f"token {SUITE_TOKEN}")
-
-        # -- ledger --------------------------------------------------------------
-        lines = self._ledger_lines(ledger_path)
-        self.assertEqual(len(lines), 1, lines)
-        columns = lines[0].split()
-        self.assertEqual(len(columns), 3, lines)
-        self.assertEqual(columns[0], str(runner["id"]))
-        self.assertEqual(columns[2], "3")
-        epoch = int(columns[1])
-        self.assertLessEqual(abs(epoch - int(time.time())), EPOCH_TOLERANCE)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_honors_explicit_env_overrides(self):
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp)
-        seed_path = os.path.join(tmp, "seed.json")
-        ledger_path = os.path.join(tmp, "ledger")
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_FORGEJO_URL": self.mock.base_url,
-            "FEGIES_ORG": "org-alt",
-            "FEGIES_SLOT": "9",
-            "FEGIES_RUNNER_NAME": "custom-runner-name",
-            "FEGIES_CACHE_URL": "http://10.11.12.13:9999/",
-            "FEGIES_SEED_OUT": seed_path,
-            "FEGIES_LEDGER_FILE": ledger_path,
-        })
-
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-
-        with open(seed_path, encoding="utf-8") as fh:
-            seed = json.load(fh)
-        self.assertEqual(seed["cache_url"], "http://10.11.12.13:9999/")
-
-        runner = self.mock.registered()[0]
-        self.assertEqual(runner["name"], "custom-runner-name")
-
-        register_posts = [e for e in self.mock.logged()
-                          if e["method"] == "POST" and
-                          e["path"] == "/api/v1/orgs/org-alt/actions/runners"]
-        self.assertEqual(len(register_posts), 1)
-        self.assertEqual(register_posts[0]["auth"], f"token {SUITE_TOKEN}")
-        self.assertEqual(seed["uuid"], runner["uuid"])
-        self.assertEqual(seed["token"], runner["token"])
-
-        lines = self._ledger_lines(ledger_path)
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(lines[0].split()[0], str(runner["id"]))
-        self.assertEqual(lines[0].split()[2], "9")
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_missing_forgejo_url_fails(self):
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp)
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_SLOT": "3",
-            "FEGIES_SEED_OUT": os.path.join(tmp, "seed.json"),
-            "FEGIES_LEDGER_FILE": os.path.join(tmp, "ledger"),
-            # FEGIES_FORGEJO_URL deliberately absent
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertNotEqual(proc.returncode, 0, context)
-        self.assertTrue((proc.stderr or proc.stdout).strip(),
-                        "expected a diagnostic for the missing URL")
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_non_digit_slot_fails(self):
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp)
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_FORGEJO_URL": self.mock.base_url,
-            "FEGIES_SLOT": "slot-three",           # violates ^[0-9]+$
-            "FEGIES_SEED_OUT": os.path.join(tmp, "seed.json"),
-            "FEGIES_LEDGER_FILE": os.path.join(tmp, "ledger"),
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertNotEqual(proc.returncode, 0, context)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_unreachable_server_fails(self):
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp)
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_FORGEJO_URL": f"http://127.0.0.1:{closed_port()}",
-            "FEGIES_SLOT": "3",
-            "FEGIES_SEED_OUT": os.path.join(tmp, "seed.json"),
-            "FEGIES_LEDGER_FILE": os.path.join(tmp, "ledger"),
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertNotEqual(proc.returncode, 0, context)
-        self.assertTrue((proc.stderr or proc.stdout).strip(),
-                        "expected a diagnostic for the unreachable server")
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_wrong_token_fails_and_reports_http_code(self):
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp, token="deliberately-wrong-token")
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_FORGEJO_URL": self.mock.base_url,
-            "FEGIES_SLOT": "3",
-            "FEGIES_SEED_OUT": os.path.join(tmp, "seed.json"),
-            "FEGIES_LEDGER_FILE": os.path.join(tmp, "ledger"),
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertNotEqual(proc.returncode, 0, context)
-        combined = proc.stderr + proc.stdout
-        self.assertIn("401", combined, context)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_fails_clearly_without_curl_or_jq_on_path(self):
-        if shutil.which("curl") and shutil.which("jq"):
-            self.skipTest("curl and jq are on PATH (CI/devShell); this "
-                          "missing-tool failure mode is only exercised "
-                          "when the tools are absent")
-        tmp = scratch_dir(self)
-        creds = self._make_creds(tmp)
-        # Bare PATH: common shell utilities, but NOT curl/jq.
-        bin_dir = os.path.join(tmp, "bin")
-        os.mkdir(bin_dir)
-        whitelist = ("bash", "env", "cat", "mkdir", "install", "chmod",
-                     "sed", "head", "cut", "tr", "sort", "uniq", "awk",
-                     "dirname", "basename", "readlink", "stat", "grep",
-                     "wc", "python3")
-        for tool in whitelist:
-            found = shutil.which(tool)
-            if found:
-                os.symlink(found, os.path.join(bin_dir, tool))
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": creds,
-            "FEGIES_FORGEJO_URL": self.mock.base_url,
-            "FEGIES_SLOT": "3",
-            "FEGIES_SEED_OUT": os.path.join(tmp, "seed.json"),
-            "FEGIES_LEDGER_FILE": os.path.join(tmp, "ledger"),
-        }, keep_path=False)
-        env["PATH"] = bin_dir
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertNotEqual(proc.returncode, 0, context)
-        combined = f"{proc.stderr}\n{proc.stdout}"
-        self.assertTrue("curl" in combined or "jq" in combined,
-                        f"expected a clear missing-tool message (curl/jq); "
-                        f"got: {context}")
-
-
-# --------------------------------------------------------------------------- #
-# prune.sh contract
-# --------------------------------------------------------------------------- #
-
-
-class PruneContractTests(ScriptContractsBase):
-
-    def _run_prune(self, tmp: str, ledger: str, url=_OMIT,
-                   max_age=None, keep=None) -> subprocess.CompletedProcess:
-        env = dict(script_env())
-        env["FEGIES_FORGEJO_URL"] = (self.mock.base_url if url is _OMIT
-                                     else url)
-        env["FEGIES_RUNNER_TOKEN_FILE"] = write_file(
-            os.path.join(tmp, "runner-token"), SUITE_TOKEN)
-        env["FEGIES_LEDGER_FILE"] = ledger
-        if max_age is not None:
-            env["FEGIES_MAX_AGE"] = max_age
-        if keep is not None:
-            env["FEGIES_KEEP_LEDGER"] = str(keep)
-        return run_lib_script(PRUNE_NAME, env, cwd=tmp)
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_fresh_entry_is_kept_without_deletes(self):
-        tmp = scratch_dir(self)
-        runner_id = self._register_rest(f"{DEFAULT_NAME_PREFIX}1")
-        fresh_line = f"{runner_id} {NOW} 1"
-        ledger = write_file(os.path.join(tmp, "ledger"), fresh_line + "\n")
-        proc = self._run_prune(tmp, ledger)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        self.assertEqual(self._delete_paths(), [])
-        self.assertEqual(len(self.mock.registered()), 1)
-        self.assertEqual(self._ledger_lines(ledger), [fresh_line])
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_aged_entry_with_remote_runner_is_deleted(self):
-        tmp = scratch_dir(self)
-        runner_id = self._register_rest(f"{DEFAULT_NAME_PREFIX}97")
-        ledger = write_file(os.path.join(tmp, "ledger"),
-                            f"{runner_id} {AGED} 97\n")
-        proc = self._run_prune(tmp, ledger)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        delete_path = f"/api/v1/orgs/fegies/actions/runners/{runner_id}"
-        self.assertEqual(self._delete_paths(), [delete_path])
-        self.assertEqual(self.mock.registered(), [])
-        self.assertNotIn(str(runner_id),
-                         "\n".join(self._ledger_lines(ledger)))
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_aged_entry_absent_remotely_makes_no_delete(self):
-        tmp = scratch_dir(self)
-        ledger = write_file(os.path.join(tmp, "ledger"),
-                            f"555001 {AGED} 55\n")
-        proc = self._run_prune(tmp, ledger)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        self.assertEqual(self._delete_paths(), [])
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_empty_or_missing_ledger_is_a_noop(self):
-        for variant, content in (("missing", None), ("empty", "")):
-            with self.subTest(variant=variant):
-                tmp = scratch_dir(self)
-                ledger_path = os.path.join(tmp, "void", "registered-runners")
-                if content is not None:
-                    ledger_path = write_file(ledger_path, content)
-                proc = self._run_prune(tmp, ledger_path)
-                context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-                self.assertEqual(proc.returncode, 0, context)
-                self.assertEqual(self._delete_paths(), [])
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_unreachable_server_soft_fails_with_warning(self):
-        tmp = scratch_dir(self)
-        ledger = write_file(os.path.join(tmp, "ledger"),
-                            f"424242 {NOW} 2\n555002 {AGED} 5\n")
-        proc = self._run_prune(tmp, ledger,
-                               url=f"http://127.0.0.1:{closed_port()}")
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0,
-                         "soft-fail on unreachable server: " + context)
-        self.assertTrue(proc.stderr.strip(), "warning expected: " + context)
-        self.assertEqual(self._delete_paths(), [])
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_prune_deletes_and_compacts_to_last_keep_lines(self):
-        # Two aged entries that DO exist remotely (deleted), three fresh
-        # ones, FEGIES_KEEP_LEDGER=2: recipients are dropped for the
-        # deleted ids, then the ledger is truncated to the LAST 2 lines --
-        # regardless of how aged-but-absent lines are handled locally, so
-        # the assertion is interpretation-neutral.
-        tmp = scratch_dir(self)
-        deleted_1 = self._register_rest(f"{DEFAULT_NAME_PREFIX}3")
-        deleted_2 = self._register_rest(f"{DEFAULT_NAME_PREFIX}4")
-        lines = [
-            f"{deleted_1} {AGED} 3",
-            f"{deleted_2} {AGED} 4",
-            f"770001 {NOW} 1",
-            f"770002 {NOW} 2",
-            f"770003 {NOW} 3",
-        ]
-        ledger = write_file(os.path.join(tmp, "ledger"),
-                            "\n".join(lines) + "\n")
-        proc = self._run_prune(tmp, ledger, keep="2")
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        self.assertEqual(
-            self._delete_paths(),
-            [f"/api/v1/orgs/fegies/actions/runners/{deleted_1}",
-             f"/api/v1/orgs/fegies/actions/runners/{deleted_2}"])
-        self.assertEqual(self._ledger_lines(ledger), lines[-2:])
-        self.assertEqual(self.mock.registered(), [])
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_max_age_accepts_other_units(self):
-        tmp = scratch_dir(self)
-        runner_id = self._register_rest(f"{DEFAULT_NAME_PREFIX}5")
-        ledger = write_file(os.path.join(tmp, "ledger"),
-                            f"{runner_id} {NOW - 3600} 5\n")   # 1h old
-        proc = self._run_prune(tmp, ledger, max_age="30m")
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        delete_path = f"/api/v1/orgs/fegies/actions/runners/{runner_id}"
-        self.assertEqual(self._delete_paths(), [delete_path])
-        self.assertNotIn(str(runner_id),
-                         "\n".join(self._ledger_lines(ledger)))
-
-
-# --------------------------------------------------------------------------- #
-# WORKSTREAM B — repo-scoped registration + attic seed (register.sh additions)
-# --------------------------------------------------------------------------- #
-
-REPO_ATTACH = "projectx"                     # FEGIES_REPO fixture value
-REPO_REGISTER_PATH = f"/api/v1/repos/fegies/{REPO_ATTACH}/actions/runners"
-DEFAULT_REPO_RUNNER_NAME = f"fegies-ci-{REPO_ATTACH}"  # + "-<slot>"
+# Fixtures shared by the push-hook and nested-KVM-check suites.
+REPO_ATTACH = "projectx"                     # attic cache/repo fixture name
 ATTIC_BASE_URL = "http://10.0.2.2:4130"
 ATTIC_CACHE_URL = f"{ATTIC_BASE_URL}/{REPO_ATTACH}"
 FAKE_ATTIC_TOKEN = "eyJfaGQucGF0dGVybi5sb29rLnJzLXNpZ25lZC5tb2Nr"  # JWT-shaped
-FAKE_ATTIC_PUBLIC_KEY = f"{REPO_ATTACH}:MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3OA=="
 
-
-def _make_adm_stub(tmp: str) -> str:
-    """A tiny `atticd-atticadm` stand-in.
-
-    Prints a JWT-shaped token (same one for every invocation) and appends the
-    arguments of each invocation (one `argv` JSON list per line) to
-    $FEGIES_TEST_ADM_LOG so the tests can assert the MINIMAL grant set.
-    """
-    stub = os.path.join(tmp, "bin-atticadm")
-    script = write_file(os.path.join(tmp, "adm-stub.py"), f'''
-import json
-import os
-import sys
-
-log = os.environ["FEGIES_TEST_ADM_LOG"]
-with open(log, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-if "--dump-claims" in sys.argv:
-    print(json.dumps({{
-        "sub": "stub",
-        "https://jwt.attic.rs/v1": {{"caches": {{"{REPO_ATTACH}": {{"r": 1, "w": 1}}}}}}}}))
-else:
-    print("{FAKE_ATTIC_TOKEN}")
-''')
-    write_file(stub, f"#!/usr/bin/env bash\nexec {sys.executable} {script} \"$@\"\n", mode=0o755)
-    return stub
-
-
-class RegisterRepoScopeTests(ScriptContractsBase):
-    """Repo-scope registration + attic token minting (FEGIES_REPO set)."""
-
-    def _register_env(self, tmp: str, extra: dict[str, str] | None = None,
-                      *, with_repo: bool = True) -> dict[str, str]:
-        env = script_env({
-            "CREDENTIALS_DIRECTORY": self._make_creds(tmp),
-            "FEGIES_FORGEJO_URL": self.mock.base_url,
-            "FEGIES_SLOT": "7",
-            "FEGIES_SEED_OUT": os.path.join(tmp, "seed.json"),
-            "FEGIES_LEDGER_FILE": os.path.join(tmp, "ledger"),
-        })
-        if with_repo:
-            env["FEGIES_REPO"] = REPO_ATTACH
-        if extra:
-            env.update(extra)
-        return env
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_repo_scope_hits_repo_endpoint_with_repo_name(self):
-        tmp = scratch_dir(self)
-        # The pool wrapper encodes the systemd instance into FEGIES_SLOT_INSTANCE
-        env = self._register_env(tmp, {"FEGIES_SLOT_INSTANCE": f"{REPO_ATTACH}.7"})
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-
-        registry = self.mock.registered()
-        self.assertEqual(len(registry), 1)
-        # runner name fegies-ci-<repo>-<n> when FEGIES_REPO is set
-        self.assertEqual(registry[0]["name"], f"{DEFAULT_REPO_RUNNER_NAME}-7")
-        self.assertTrue(registry[0]["ephemeral"])
-
-        register_posts = [e for e in self.mock.logged()
-                          if e["method"] == "POST" and
-                          e["path"] == REPO_REGISTER_PATH]
-        self.assertEqual(len(register_posts), 1, self.mock.logged())
-        self.assertEqual(register_posts[0]["auth"], f"token {SUITE_TOKEN}")
-
-        with open(os.path.join(tmp, "seed.json"), encoding="utf-8") as fh:
-            seed = json.load(fh)
-        self.assertEqual(seed["forgejo_url"], self.mock.base_url)
-        # org path untouched by this registration (assert via the request log)
-        self.assertEqual([e for e in self.mock.logged()
-                          if e["path"].startswith("/api/v1/orgs/") and
-                          e["method"] == "POST"], [])
-
-        # ledger third column = the systemd slot-instance (repo.slot)
-        lines = self._ledger_lines(os.path.join(tmp, "ledger"))
-        self.assertEqual(lines[0].split()[2], f"{REPO_ATTACH}.7")
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_ledger_defaults_to_the_numeric_slot_without_instance(self):
-        tmp = scratch_dir(self)
-        env = self._register_env(tmp, {"FEGIES_SLOT_INSTANCE": ""})
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        lines = self._ledger_lines(os.path.join(tmp, "ledger"))
-        self.assertEqual(lines[0].split()[2], "7")
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_attic_seed_and_minimal_pattern_scoped_grants(self):
-        tmp = scratch_dir(self)
-        adm_stub = _make_adm_stub(tmp)
-        adm_log = os.path.join(tmp, "adm.log")
-        keys_file = write_file(
-            os.path.join(tmp, "cache-keys"),
-            f'{{"cache": "other-cache", "public_key": "other:ZZZ"}}\n' +
-            f'{{"cache": "{REPO_ATTACH}", "public_key": "{FAKE_ATTIC_PUBLIC_KEY}"}}\n')
-        env = self._register_env(tmp, {
-            "FEGIES_TEST_ADM_LOG": adm_log,
-            "FEGIES_ATTIC_SERVER_URL": ATTIC_BASE_URL,
-            "FEGIES_ATTIC_ADM": adm_stub,
-            "FEGIES_ATTIC_KEY_FILE": keys_file,
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        self.assertIn("stub", proc.stderr, "operators get the token claims in journald " + context)
-
-        with open(os.path.join(tmp, "seed.json"), encoding="utf-8") as fh:
-            seed = json.load(fh)
-        self.assertEqual(seed["nix_cache_url"], ATTIC_CACHE_URL)
-        self.assertEqual(seed["nix_cache_token"], FAKE_ATTIC_TOKEN)
-        self.assertEqual(seed["nix_cache_name"], REPO_ATTACH)
-        self.assertEqual(seed["nix_cache_public_key"], FAKE_ATTIC_PUBLIC_KEY)
-
-        with open(adm_log, encoding="utf-8") as fh:
-            invocations = [json.loads(line) for line in fh if line.strip()]
-        claims = [a for a in invocations if "--dump-claims" in a]
-        mints = [a for a in invocations if "--dump-claims" not in a]
-        self.assertEqual(len(claims), 1, invocations)
-        self.assertEqual(len(mints), 1, invocations)
-
-        mint = mints[0]
-        self.assertEqual(mint[0], "make-token", invocations)
-        self.assertIn("--sub", mint)
-        self.assertEqual(mint[mint.index("--sub") + 1], "fegies-ci-slot-7")
-        self.assertEqual(mint[mint.index("--pull") + 1], REPO_ATTACH)
-        self.assertEqual(mint[mint.index("--push") + 1], REPO_ATTACH)
-        for forbidden in ("--create-cache", "--delete", "--configure-cache",
-                          "--configure-cache-retention", "--destroy-cache"):
-            self.assertNotIn(forbidden, mint, invocations)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_register_without_attic_env_keeps_seed_mirror_only(self):
-        tmp = scratch_dir(self)
-        proc = run_lib_script(REGISTER_NAME, self._register_env(tmp), cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        with open(os.path.join(tmp, "seed.json"), encoding="utf-8") as fh:
-            seed = json.load(fh)
-        for key in ("nix_cache_url", "nix_cache_token", "nix_cache_name",
-                    "nix_cache_public_key"):
-            self.assertNotIn(key, seed)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_attic_env_without_repo_stays_attic_free_and_warns(self):
-        tmp = scratch_dir(self)
-        adm_stub = _make_adm_stub(tmp)
-        env = self._register_env(tmp, {
-            "FEGIES_TEST_ADM_LOG": os.path.join(tmp, "adm.log"),
-            "FEGIES_ATTIC_SERVER_URL": ATTIC_BASE_URL,
-            "FEGIES_ATTIC_ADM": adm_stub,
-        }, with_repo=False)
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        with open(os.path.join(tmp, "seed.json"), encoding="utf-8") as fh:
-            seed = json.load(fh)
-        self.assertNotIn("nix_cache_url", seed)
-        self.assertIn("warning", (proc.stderr + proc.stdout), context)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_attic_env_with_unset_public_key_stays_attic_free(self):
-        tmp = scratch_dir(self)
-        keys_file = write_file(os.path.join(tmp, "cache-keys"),
-                               '{"cache": "some-other-cache", "public_key": "other:ZQ"}\n')
-        env = self._register_env(tmp, {
-            "FEGIES_TEST_ADM_LOG": os.path.join(tmp, "adm.log"),
-            "FEGIES_ATTIC_SERVER_URL": ATTIC_BASE_URL,
-            "FEGIES_ATTIC_ADM": _make_adm_stub(tmp),
-            "FEGIES_ATTIC_KEY_FILE": keys_file,
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        with open(os.path.join(tmp, "seed.json"), encoding="utf-8") as fh:
-            seed = json.load(fh)
-        self.assertNotIn("nix_cache_url", seed)
-        self.assertIn(REPO_ATTACH, (proc.stderr + proc.stdout), context)
-
-    @unittest.skipUnless(_HAVE_REGISTER, MISSING_TREE_MSG)
-    def test_missing_token_minter_fails_loudly(self):
-        tmp = scratch_dir(self)
-        env = self._register_env(tmp, {
-            "FEGIES_ATTIC_SERVER_URL": ATTIC_BASE_URL,
-            "FEGIES_ATTIC_ADM": os.path.join(tmp, "no-such-adm"),
-        })
-        proc = run_lib_script(REGISTER_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertNotEqual(proc.returncode, 0, context)
-        self.assertIn("FEGIES_ATTIC_ADM", (proc.stderr + proc.stdout), context)
+NO_LIB_SH_MSG = "lib/fegies-ci-*.sh not in tree yet"
 
 
 # --------------------------------------------------------------------------- #
-# WORKSTREAM B — prune safety-belt: repo-scoped runner names must be deleted
-# with the DEFAULT prefix too ("fegies-ci-"; used to be "fegies-ci-slot-").
-# --------------------------------------------------------------------------- #
-
-
-class PruneRepoScopeTests(ScriptContractsBase):
-
-    def _register_repo_rest(self, name: str) -> int:
-        status, _, raw = self.mock.send_json(
-            "POST", REPO_REGISTER_PATH, {"name": name, "ephemeral": True},
-            headers={"Authorization": f"token {SUITE_TOKEN}"})
-        self.assertEqual(status, 200, raw)
-        return int(json.loads(raw)["id"])
-
-    @unittest.skipUnless(_HAVE_PRUNE, MISSING_TREE_MSG)
-    def test_default_prefix_deletes_aged_repo_scoped_runner(self):
-        tmp = scratch_dir(self)
-        runner_id = self._register_repo_rest(f"fegies-ci-{REPO_ATTACH}-5")
-        ledger = write_file(os.path.join(tmp, "ledger"),
-                            f"{runner_id} {AGED} {REPO_ATTACH}.5\n")
-        env = dict(script_env())
-        env["FEGIES_FORGEJO_URL"] = self.mock.base_url
-        env["FEGIES_RUNNER_TOKEN_FILE"] = write_file(
-            os.path.join(tmp, "runner-token"), SUITE_TOKEN)
-        env["FEGIES_LEDGER_FILE"] = ledger
-        # FEGIES_NAME_PREFIX: NOT set — the default must cover repo-scoped
-        # names (fegies-ci-<repo>-<n>) now.
-        proc = run_lib_script(PRUNE_NAME, env, cwd=tmp)
-        context = f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
-        self.assertEqual(proc.returncode, 0, context)
-        self.assertEqual(
-            self._delete_paths(),
-            [f"/api/v1/orgs/fegies/actions/runners/{runner_id}"])
-        self.assertEqual(self.mock.registered(), [])
-        self.assertEqual(self._ledger_lines(ledger), [])
-
-
-# --------------------------------------------------------------------------- #
-# WORKSTREAM B — nix post-build push hook contract
+# nix post-build push hook contract
 # --------------------------------------------------------------------------- #
 
 PUSH_HOOK_NAME = "fegies-ci-nix-push-hook.sh"
@@ -955,8 +295,8 @@ class AtticdRoundTripTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertNotIn(seen, ("", "000"), "atticd did not listen")
 
-        # Mint the scoped token the way lib/fegies-ci-register.sh does (via
-        # an atticd-atticadm binary with the RS256 secret in its environment;
+        # Mint the scoped token the way fegies-ci-run does (via an
+        # atticd-atticadm binary with the RS256 secret in its environment;
         # the production wrapper loads the same value from the atticd env
         # file). The secret never leaves this test's env plumbing.
         attic_adm_env = dict(os.environ,
@@ -1012,7 +352,9 @@ class AtticdRoundTripTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# Shell syntax / style gates for whatever lib/*.sh exist
+# Shell syntax / style gates for whatever lib/*.sh remain (guest push hook,
+# nested-KVM check; the host register/boot/prune scripts were replaced by
+# the Rust crate lib/fegies-ci-dispatch)
 # --------------------------------------------------------------------------- #
 
 
@@ -1024,7 +366,7 @@ class LibShellGates(unittest.TestCase):
     def test_bash_syntax(self):
         files = self._sh_files()
         if not files:
-            self.skipTest(MISSING_TREE_MSG)
+            self.skipTest(NO_LIB_SH_MSG)
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not on PATH")
@@ -1039,7 +381,7 @@ class LibShellGates(unittest.TestCase):
     def test_shellcheck_errors(self):
         files = self._sh_files()
         if not files:
-            self.skipTest(MISSING_TREE_MSG)
+            self.skipTest(NO_LIB_SH_MSG)
         shellcheck = shutil.which("shellcheck")
         if shellcheck is None:
             self.skipTest("shellcheck not on PATH")

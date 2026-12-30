@@ -42,6 +42,11 @@
         }
       ];
 
+      # Host-side Rust package for the on-demand pool: `fegies-ci-run` (slot
+      # launcher) + `fegies-ci-dispatch` (org jobs-list dispatcher loop).
+      fegies-ci-dispatch-pkg =
+        pkgs.callPackage ./lib/fegies-ci-dispatch/package.nix { };
+
       # Host configuration with every module enabled, used only to keep the
       # host-side systemd wiring and option plumbing honest in CI: all NixOS
       # module assertions and unit definitions are evaluated without building
@@ -69,32 +74,26 @@
             fegies.ci.nestedKvm.enable = true;
             fegies.ci.pool = {
               enable = true;
+              dispatchPackage = self.packages.${system}.fegies-ci-dispatch;
               image = self.packages.${system}.ci-vm;
               forgejo.runnerTokenFile = pkgs.writeText "dummy-token" "dummy";
+              dispatchTokenFile = pkgs.writeText "dummy-dispatch-token" "dummy-dispatch";
               cacheSecretFile = pkgs.writeText "dummy-cache-secret" "dummy";
-              # WORKSTREAM B: the pool is per-repo — two repos, 2+1 slots.
+              # On-demand pool: two repos, 2+1 slot budgets (dispatcher-enforced).
               repos = [
                 {
                   name = "project-slack";
                   slots = 2;
-                  runnerTokenFile = pkgs.writeText "slack-token" "slack";
                 }
                 {
                   name = "projectMercury";
                   slots = 1;
-                  runnerTokenFile = pkgs.writeText "mercury-token" "mercury";
                 }
               ];
             };
           }
         ];
       };
-
-      # repo.name → slot instance names, the canonical instance inventory
-      # (used by both pool-autostart-wiring and pool-repo-scoping).
-      poolInstances = lib.concatMap
-        (r: lib.map (i: "${r.name}.${toString i}") (lib.range 1 r.slots))
-        testHost.config.fegies.ci.pool.repos;
     in
     {
       nixosModules.default = ./modules;
@@ -104,8 +103,10 @@
       packages.${system} = {
         # Direct-kernel runner image artifacts (linkFarm): system.squashfs,
         # kernel, initrd, kernel-params — consumed by fegies.ci.pool.image
-        # and by lib/fegies-ci-boot.sh (see lib/mk-runner-image.nix).
+        # (see lib/mk-runner-image.nix).
         ci-vm = ciVmFarm;
+        # Host-side on-demand pool launcher + dispatcher.
+        fegies-ci-dispatch = fegies-ci-dispatch-pkg;
         # Exposed for the test harness (harness runs cache-server host-side).
         forgejo-runner = pkgs.forgejo-runner;
       };
@@ -147,6 +148,10 @@
           # should evaluate when invoked via `nix run .#e2e` from inside the
           # repo, else fall back to its own git-based resolution.
           export FEGIES_E2E_REPO_ROOT="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
+          # Per-job launcher package (fegies-ci-run): the app never runs the
+          # dispatcher itself, but the e2e helpers invoke fegies-ci-run, so
+          # the built package is an input and handed over via the knob.
+          export FEGIES_E2E_DISPATCH_BIN="${fegies-ci-dispatch-pkg}/bin/fegies-ci-run"
           exec ${./tests/run-e2e.sh}
         '');
       };
@@ -160,26 +165,30 @@
           touch $out
         '';
 
-        # ── WORKSTREAM C: direct-kernel boot wiring ─────────────────────────
+        # ── direct-kernel boot wiring (on-demand launcher) ──────────────────
         #
         # 1. the ci-vm linkFarm contains EXACTLY the four artifacts and
         #    nixos.qcow2 is GONE;
         # 2. the kernel cmdline file carries console=ttyS0 (and this pin's
         #    required init=<toplevel>/prepare-root);
-        # 3. the pool slot unit plumbers the four artifacts as env;
-        # 4. the boot script's qemu argv: -kernel/-initrd/-append present,
-        #    the squashfs drive read-only, exactly three discard=unmap
-        #    per-job drives, no -drive …nixos.qcow2 and no bootloader
-        #    mention anywhere;
+        # 3. the dispatcher's jobTemplate points at the four artifacts
+        #    (farm links resolve to the real files);
+        # 4. the launcher's `fegies-ci-run --print-argv <instance>` against a
+        #    fixture job.json produces the direct-kernel qemu argv:
+        #    -kernel/-initrd/-append present, squashfs drive read-only raw,
+        #    three raw per-job drives (upper.raw/tmp.raw/repo.raw) inside the
+        #    job dir, no qcow2 / discard=unmap / nixos.qcow2, ga+monitor
+        #    sockets in the job dir, fw_cfg seed in the job dir;
         # 5. system.squashfs is a zstd squashfs (unsquashfs -s header probe).
         direct-kernel-wiring = pkgs.runCommand "fegies-ci-direct-kernel-wiring-check" {
           nativeBuildInputs = with pkgs; [ gnugrep coreutils squashfsTools ];
           image = self.packages.${system}.ci-vm;
-          bootScript = ./lib/fegies-ci-boot.sh;
-          envSquash = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_SQUASHFS or "";
-          envKernel = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_KERNEL or "";
-          envInitrd = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_INITRD or "";
-          envParams = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_KERNEL_PARAMS or "";
+          launcher = self.packages.${system}.fegies-ci-dispatch;
+          dispatchConfig = testHost.config.systemd.services.fegies-ci-pool-dispatch.serviceConfig.ExecStart;
+          envParams = "${testHost.config.fegies.ci.pool.image}/kernel-params";
+          envSquash = "${testHost.config.fegies.ci.pool.image}/system.squashfs";
+          envKernel = "${testHost.config.fegies.ci.pool.image}/kernel";
+          envInitrd = "${testHost.config.fegies.ci.pool.image}/initrd";
         } ''
           set -euo pipefail
 
@@ -200,9 +209,13 @@
           grep -qE "init=/nix/store/[a-z0-9]{32}-nixos-system-.*/prepare-root" "$envParams" \
             || { echo "FAIL: kernel-params lack init=<toplevel>/prepare-root" >&2; exit 1; }
 
-          # 3. pool wiring: the four env values must resolve INTO the
-          #    four artifacts (farm links dereference to the real files —
-          #    kernel → <linux>/bzImage, initrd → <initrd>/initrd)
+          # 3. dispatcher jobTemplate wiring: the four artifact paths must
+          #    resolve INTO the four artifacts (farm links dereference to the
+          #    real files — kernel → <linux>/bzImage, initrd → <initrd>/initrd)
+          case "$dispatchConfig" in
+            *fegies-ci-dispatch*--config*) ;;
+            *) echo "FAIL: dispatcher ExecStart does not run fegies-ci-dispatch --config (got '$dispatchConfig')" >&2; exit 1 ;;
+          esac
           for f in "$envSquash system.squashfs" "$envKernel bzImage" \
                    "$envInitrd initrd" "$envParams fegies-ci-kernel-params"; do
             path="''${f% *}"
@@ -210,30 +223,76 @@
             resolved="$(readlink -f "$path")"
             case "$(basename "$resolved")" in
               *"$want") ;;
-              *) echo "FAIL: FEGIES_* env '$path' does not resolve to *$want (got '$resolved')" >&2; exit 1 ;;
+              *) echo "FAIL: image artifact '$path' does not resolve to *$want (got '$resolved')" >&2; exit 1 ;;
             esac
           done
 
-          # 4. qemu argv contract in the boot script
-          grep -q -- '-kernel' "$bootScript"
-          grep -q -- '-initrd' "$bootScript"
-          grep -q -- '-append' "$bootScript"
-          grep -q 'FEGIES_SQUASHFS,if=none,read-only=on,format=raw' "$bootScript" \
+          # 4. launcher qemu argv contract: build a fixture instance under a
+          #    temp statedir and ask `fegies-ci-run --print-argv` for the
+          #    exact argv. Dummy artifact files satisfy validate_artifacts.
+          export FEGIES_STATEDIR="$PWD/statedir"
+          inst="demorepo.abcdef01-2345-6789-abcd-ef0123456789"
+          jobdir="$FEGIES_STATEDIR/jobs/$inst"
+          mkdir -p "$jobdir" "$PWD/artifacts"
+          touch "$PWD/artifacts/system.squashfs" "$PWD/artifacts/kernel" \
+                "$PWD/artifacts/initrd"
+          printf 'console=ttyS0 init=/run/prepare-root\n' > "$PWD/artifacts/kernel-params"
+          cat > "$jobdir/job.json" <<EOF_JSON
+          {
+            "repo": "demorepo",
+            "handle": "abcdef01-2345-6789-abcd-ef0123456789",
+            "forgejoUrl": "https://forgejo.example",
+            "org": "fegies",
+            "credentials": { "runnerToken": "runner-token", "cacheSecret": "cache-secret" },
+            "cacheUrl": "http://10.0.2.2:4127/",
+            "image": {
+              "squashfs": "$PWD/artifacts/system.squashfs",
+              "kernel": "$PWD/artifacts/kernel",
+              "initrd": "$PWD/artifacts/initrd",
+              "kernelParams": "$PWD/artifacts/kernel-params"
+            },
+            "cpuModel": "host",
+            "cpus": 4,
+            "memory": 2048,
+            "nixUpperDiskSize": "40G",
+            "tmpDiskSize": "16G",
+            "repoDiskSize": "8G",
+            "qemu": "qemu-system-x86_64"
+          }
+          EOF_JSON
+
+          "$launcher/bin/fegies-ci-run" --print-argv "$inst" > argv.txt
+          echo "launcher argv:"
+          cat argv.txt
+
+          grep -qx -- '-kernel' argv.txt
+          grep -qx -- '-initrd' argv.txt
+          grep -qx -- '-append' argv.txt
+          grep -q "^file=$PWD/artifacts/system.squashfs,if=none,read-only=on,format=raw" argv.txt \
             || { echo "FAIL: the store lower drive must be read-only=on,format=raw" >&2; exit 1; }
-          grep -q 'virtio-blk-pci,drive=sqfs-lower,serial=fegies-store' "$bootScript" \
+          grep -q 'virtio-blk-pci,drive=sqfs-lower,serial=fegies-store' argv.txt \
             || { echo "FAIL: the store lower must ride a virtio-blk device with its serial" >&2; exit 1; }
-          n="$(grep -c 'discard=unmap' "$bootScript" || true)"
-          test "$n" -eq 3 \
-            || { echo "FAIL: expected exactly 3 discard=unmap drives, got $n" >&2; exit 1; }
-          for pair in "upper FEGIES_NIX_UPPER" "tmp FEGIES_TMP_DISK" "repo FEGIES_REPO_DISK"; do
-            d="''${pair% *}"; var="''${pair#* }"
-            grep -q "$var,if=none,format=qcow2,discard=unmap" "$bootScript" \
-              || { echo "FAIL: per-job $d drive must be qcow2 with discard=unmap" >&2; exit 1; }
+          for d in upper tmp repo; do
+            grep -qx "file=$jobdir/$d.raw,if=none,format=raw,id=disk-$d" argv.txt \
+              || { echo "FAIL: per-job $d drive must be a raw drive in the job dir" >&2; exit 1; }
           done
-          if grep -q "nixos.qcow2" "$bootScript"; then
-            echo "FAIL: nixos.qcow2 references linger in boot wiring" >&2
-            exit 1
+          if grep -q 'discard=unmap' argv.txt; then
+            echo "FAIL: discard=unmap must be gone (raw sparse drives)" >&2; exit 1
           fi
+          if grep -q 'format=qcow2\|nixos.qcow2\|qemu-img' argv.txt; then
+            echo "FAIL: qcow2/qemu-img references linger in launcher argv" >&2; exit 1
+          fi
+          grep -q "fw_cfg" argv.txt
+          grep -q "file=$jobdir/seed.json" argv.txt \
+            || { echo "FAIL: fw_cfg seed must live in the job dir" >&2; exit 1; }
+          grep -q "path=$jobdir/ga.sock" argv.txt \
+            || { echo "FAIL: ga socket must live in the job dir" >&2; exit 1; }
+          grep -q "unix:$jobdir/monitor.sock" argv.txt \
+            || { echo "FAIL: monitor socket must live in the job dir" >&2; exit 1; }
+          grep -qx -- '-enable-kvm' argv.txt
+          grep -qx -- '-cpu' argv.txt
+          grep -qx -- '-smp' argv.txt
+          grep -qx -- '-m' argv.txt
 
           # 5. system.squashfs really is a zstd squashfs
           unsquashfs -s "$envSquash" | grep -qi "zstd" \
@@ -297,27 +356,167 @@
             touch $out
           '';
 
-        # systemd never auto-instantiates templates: assert the pool module
-        # installed one want-linked unit per configured repo × per-repo slot
-        # (WORKSTREAM B instance encoding: fegies-ci-pool@<repo>.<n>).
-        pool-autostart-wiring = pkgs.runCommand "fegies-ci-pool-autostart-check" {
-          expected = lib.concatStringsSep " " (lib.sort (a: b: a < b) poolInstances);
-          actual = lib.concatStringsSep " " (lib.sort (a: b: a < b) (
-            lib.map
-              (u: lib.removePrefix "fegies-ci-pool@" (lib.removeSuffix ".service" u))
-              (lib.filter
-                (u: lib.hasPrefix "fegies-ci-pool@" u && u != "fegies-ci-pool@.service")
-                (lib.attrNames testHost.config.systemd.units))
-          ));
-          allWanted = toString (lib.all
-            (n: (testHost.config.systemd.units."fegies-ci-pool@${n}.service".wantedBy or [ ]) != [ ])
-            poolInstances);
-        } ''
-          echo "expected $expected instance units, found $actual, all wantedBy wired: $allWanted"
-          test "$allWanted" = 1
-          test "$actual" = "$expected"
-          touch $out
-        '';
+        # On-demand pool wiring: NO per-repo × slot want-links (VMs are
+        # started by the dispatcher, not at boot); the template exists with
+        # ExecStart = <fegies-ci-run> %i, Restart is NOT always, MemoryMax
+        # derives from pool.memory, the template loads only org-scoped
+        # credentials, the dispatcher unit + slice + polkit rule exist, and
+        # no prune/reset units linger.
+        pool-autostart-wiring =
+          let
+            poolUnits = lib.filter (u: lib.hasPrefix "fegies-ci-pool@" u) (lib.attrNames testHost.config.systemd.units);
+            instanceUnits = lib.filter (u: u != "fegies-ci-pool@.service") poolUnits;
+            template = testHost.config.systemd.services."fegies-ci-pool@";
+            dispatch = testHost.config.systemd.services.fegies-ci-pool-dispatch;
+            names = lib.attrNames testHost.config.systemd.units;
+            # prune/reset absence covers every systemd attr namespace: units,
+            # service/timer/slice attr names (incl. timers that never surface
+            # in systemd.units when not generated as unit files).
+            pruneResetNames =
+              (lib.filter (n: lib.hasPrefix "fegies-ci-prune" n || lib.hasPrefix "fegies-ci-pool-reset" n) names)
+              ++ (lib.filter (n: lib.hasPrefix "fegies-ci-prune" n || lib.hasPrefix "fegies-ci-pool-reset" n) (
+                lib.attrNames testHost.config.systemd.services
+                ++ lib.attrNames testHost.config.systemd.timers
+                ++ lib.attrNames testHost.config.systemd.slices
+                ++ lib.attrNames testHost.config.systemd.units
+              ));
+            hasPrune = lib.any (u: lib.hasPrefix "fegies-ci-prune" u) pruneResetNames;
+            hasReset = lib.any (u: lib.hasPrefix "fegies-ci-pool-reset" u) pruneResetNames;
+            hasDispatch = lib.elem "fegies-ci-pool-dispatch.service" names;
+            sliceExists = testHost.config.systemd.slices ? fegies-ci-vms;
+            dispatcherWanted = dispatch.wantedBy;
+            dispatcherExec = dispatch.serviceConfig.ExecStart;
+            templateExec = template.serviceConfig.ExecStart;
+            templateRestart = template.serviceConfig.Restart or null;
+            templateHasRestart = template.serviceConfig ? Restart;
+            templateRuntimeMaxSec = toString (template.serviceConfig.RuntimeMaxSec or null);
+            expectedRuntimeMaxSec = testHost.config.fegies.ci.pool.runtimeMaxSec;
+            templateMemoryMax = template.serviceConfig.MemoryMax;
+            templateSlice = template.serviceConfig.Slice or "";
+            templateCredentials = template.serviceConfig.LoadCredential or [ ];
+            dispatcherCredentials = dispatch.serviceConfig.LoadCredential or [ ];
+            dispatcherHardening = {
+              inherit (dispatch.serviceConfig)
+                User
+                MemoryMax
+                NoNewPrivileges
+                ProtectSystem
+                PrivateTmp
+                ProtectHome
+                CapabilityBoundingSet
+                UMask
+                ;
+              group = dispatch.serviceConfig.Group;
+            };
+            polkit = testHost.config.security.polkit.extraConfig;
+            dispatchArgv = lib.splitString " " (toString dispatcherExec);
+            cfgIdx = lib.lists.findFirstIndex (x: x == "--config") null dispatchArgv;
+            dispatchConfigFile =
+              if cfgIdx == null then "" else builtins.readFile (builtins.elemAt dispatchArgv (cfgIdx + 1));
+            boolStr = b: if b then "true" else "false";
+          in
+          pkgs.runCommand "fegies-ci-pool-autostart-check" {
+            nativeBuildInputs = with pkgs; [ gnugrep coreutils jq ];
+            instanceUnitsStr = lib.concatStringsSep " " instanceUnits;
+            hasPrune = boolStr hasPrune;
+            hasReset = boolStr hasReset;
+            hasDispatch = boolStr hasDispatch;
+            sliceExists = boolStr sliceExists;
+            dispatcherWanted = lib.concatStringsSep " " dispatcherWanted;
+            dispatcherExec = toString dispatcherExec;
+            templateExec = toString templateExec;
+            templateHasRestart = boolStr templateHasRestart;
+            templateRestart = toString (if templateRestart == null then "<unset>" else templateRestart);
+            templateRuntimeMaxSec = templateRuntimeMaxSec;
+            expectedRuntimeMaxSec = expectedRuntimeMaxSec;
+            templateMemoryMax = toString templateMemoryMax;
+            templateMemoryHigh = toString (template.serviceConfig.MemoryHigh or "");
+            templateSlice = templateSlice;
+            templateCreds = lib.concatStringsSep " " templateCredentials;
+            dispatcherCreds = lib.concatStringsSep " " dispatcherCredentials;
+            dispatcherHardening = builtins.toJSON dispatcherHardening;
+            inherit polkit;
+            dispatchConfigJson = dispatchConfigFile;
+          } ''
+            set -euo pipefail
+
+            # 1. no per-instance units (no autostart want links); only the template
+            echo "pool instance units: ''${instanceUnitsStr:-<none>}"
+            test -z "$instanceUnitsStr" || { echo "FAIL: per-instance pool units must not exist: $instanceUnitsStr" >&2; exit 1; }
+
+            # 2. no prune/reset machinery
+            [ "$hasPrune" = "false" ] || { echo "FAIL: fegies-ci-prune units still present" >&2; exit 1; }
+            [ "$hasReset" = "false" ] || { echo "FAIL: fegies-ci-pool-reset units still present" >&2; exit 1; }
+
+            # 3. template unit: ExecStart = fegies-ci-run %i, NO Restart key
+            #    at all (dispatcher owns retry policy), RuntimeMaxSec from
+            #    pool.runtimeMaxSec (default 2h30m), MemoryMax from pool.memory
+            #    (2048+512 = 2560M), vm slice, org-scoped LoadCredentials only
+            #    (runner-token + cache-secret, no per-repo runner-token-<repo>).
+            case "$templateExec" in
+              *fegies-ci-run*%i*) ;;
+              *) echo "FAIL: template ExecStart does not run fegies-ci-run %i (got '$templateExec')" >&2; exit 1 ;;
+            esac
+            [ "$templateHasRestart" = "false" ] \
+              || { echo "FAIL: template serviceConfig must not have a Restart key (got Restart='$templateRestart')" >&2; exit 1; }
+            [ "$templateRestart" = "<unset>" ] \
+              || { echo "FAIL: template Restart must be unset (got '$templateRestart')" >&2; exit 1; }
+            [ "$templateRuntimeMaxSec" = "$expectedRuntimeMaxSec" ] \
+              || { echo "FAIL: template RuntimeMaxSec='$templateRuntimeMaxSec' (want '$expectedRuntimeMaxSec' from pool.runtimeMaxSec)" >&2; exit 1; }
+            case "$templateMemoryMax" in
+              2560M|2560M*) ;;
+              *) echo "FAIL: template MemoryMax='$templateMemoryMax' (want 2560M from memory 2048+512)" >&2; exit 1 ;;
+            esac
+            echo "template MemoryHigh=$templateMemoryHigh (memory+256)"
+            [ "$templateSlice" = "fegies-ci-vms.slice" ] || { echo "FAIL: template Slice='$templateSlice'" >&2; exit 1; }
+            printf '%s\n' "$templateCreds" > creds.txt
+            grep -q 'runner-token:' creds.txt || { echo "FAIL: template lacks runner-token credential" >&2; exit 1; }
+            grep -q 'cache-secret:' creds.txt || { echo "FAIL: template lacks cache-secret credential" >&2; exit 1; }
+            if grep -q 'runner-token-' creds.txt; then
+              echo "FAIL: per-repo runner-token-<repo> credentials must be gone" >&2; exit 1
+            fi
+
+            # 4. slice
+            [ "$sliceExists" = "true" ] || { echo "FAIL: fegies-ci-vms.slice missing" >&2; exit 1; }
+
+            # 5. dispatcher unit: exists, wantedBy multi-user, ExecStart <dispatch> --config <path>,
+            #    token credential, hardening.
+            [ "$hasDispatch" = "true" ] || { echo "FAIL: fegies-ci-pool-dispatch.service missing" >&2; exit 1; }
+            case "$dispatcherWanted" in *"multi-user.target"*) ;; *) echo "FAIL: dispatcher not wantedBy multi-user.target ($dispatcherWanted)" >&2; exit 1;; esac
+            case "$dispatcherExec" in
+              *fegies-ci-dispatch*--config*) ;;
+              *) echo "FAIL: dispatcher ExecStart does not run fegies-ci-dispatch --config (got '$dispatcherExec')" >&2; exit 1 ;;
+            esac
+            printf '%s\n' "$dispatcherCreds" | grep -q 'fegies-ci-dispatch-token:' \
+              || { echo "FAIL: dispatcher lacks dispatch-token credential" >&2; exit 1; }
+            echo "$dispatcherHardening" > hardening.json
+            jq -e '.User == "fegies-ci-pool" and .group == "fegies-ci-pool" and .MemoryMax == "64M" and .NoNewPrivileges == true and .ProtectSystem == "strict" and .PrivateTmp == true and .ProtectHome == true and .CapabilityBoundingSet == ""' hardening.json >/dev/null \
+              || { echo "FAIL: dispatcher hardening: $dispatcherHardening" >&2; exit 1; }
+
+            # 6. polkit rule present: grant manage-units for fegies-ci-pool@*.service only
+            printf '%s\n' "$polkit" > polkit.js
+            grep -qF 'polkit.addRule' polkit.js
+            grep -qF 'action.id' polkit.js
+            grep -qF 'org.freedesktop.systemd1.manage-units' polkit.js
+            grep -qF 'subject.user' polkit.js
+            grep -qF 'fegies-ci-pool' polkit.js
+            grep -qF 'fegies-ci-pool@' polkit.js
+            grep -qF '"start"' polkit.js
+            grep -qF '"stop"' polkit.js
+
+            # 7. rendered dispatch config parses and carries repos + jobTemplate
+            printf '%s\n' "$dispatchConfigJson" > dispatch.json
+            jq -e '.repos | length == 2' dispatch.json >/dev/null \
+              || { echo "FAIL: dispatch config repos list wrong" >&2; exit 1; }
+            jq -e '.jobTemplate.credentials.runnerToken == "runner-token" and .jobTemplate.credentials.cacheSecret == "cache-secret"' dispatch.json >/dev/null \
+              || { echo "FAIL: dispatch config jobTemplate.credentials wrong" >&2; exit 1; }
+            jq -e '.jobTemplate.attic.serverUrl == "http://10.0.2.2:4130" and (.jobTemplate.attic.adm | endswith("atticd-atticadm")) and (.jobTemplate.attic.keyFile | length > 0)' dispatch.json >/dev/null \
+              || { echo "FAIL: dispatch config jobTemplate.attic wrong" >&2; exit 1; }
+            jq -c '{org,labels,repos:.repos}' dispatch.json
+
+            echo "fegies-ci pool on-demand wiring: OK"
+            touch $out
+          '';
 
         # ── Workstream A: host-side nix pull-through mirror (modules/nix-mirror.nix) ──
         #
@@ -442,12 +641,12 @@
                     enable = true;
                     image = self.packages.${system}.ci-vm;
                     forgejo.runnerTokenFile = pkgs.writeText "off-probe-token" "dummy";
+                    dispatchTokenFile = pkgs.writeText "off-probe-dispatch-token" "dummy";
                     cacheSecretFile = pkgs.writeText "off-probe-secret" "dummy";
                     repos = [
                       {
                         name = "offProbeRepo";
                         slots = 1;
-                        runnerTokenFile = pkgs.writeText "off-probe-repo-token" "dummy";
                       }
                     ];
                   };
@@ -551,6 +750,16 @@
             markerScript =
               builtins.elemAt probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStartPre 0;
             runnerExecStart = probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStart;
+            # The runner ExecStart is a writeShellScript store path; its
+            # TEXT (the one-job invocation) lives in that script file.
+            # runCommand attr: strings become env vars; the script path is a
+            # store path, so the runner ExecStart script is passed by path and
+            # read inside the builder.
+            # (string env vars are not coerced from store paths — both
+            # derivations convert to string explicitly)
+            runnerScript = toString (
+              probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStart
+            );
           } ''
             set -euo pipefail
 
@@ -587,43 +796,83 @@
               || { echo "FAIL: runner unit must have exactly 2 ExecStartPre (marker + wait-net), got $n_entries: $execStartPre" >&2; exit 1; }
             grep -qF 'fegies-ci: nested-kvm status: dev-kvm=' "$markerScript" \
               || { echo "FAIL: marker text missing from the status script $markerScript" >&2; exit 1; }
-            n_start="$(grep -cF 'fegies-ci: nested-kvm status: dev-kvm=' "$runnerExecStart" || true)"
+            n_start="$(grep -cF 'fegies-ci: nested-kvm status: dev-kvm=' "$runnerScript" || true)"
             [ "''${n_start:-0}" = 0 ] \
               || { echo "FAIL: marker must not appear in the runner ExecStart script (count=$n_start)" >&2; exit 1; }
 
-            echo "fegies-ci nested-kvm guest passthrough: OK (initrd nixos.conf carries the option lines; marker in ExecStartPre exactly once)"
+            # (d) guest handle-aware one-job invocation: the runner ExecStart
+            # script reads the optional seed `handle` and passes it as
+            # `one-job --handle "$HANDLE"`, falling back to the legacy
+            # `one-job --wait --config` form only when the handle is empty.
+            cp "$runnerScript" runner-script.txt
+            grep -qF '.handle // empty' runner-script.txt \
+              || { echo "FAIL: runner script does not read the optional seed handle" >&2; exit 1; }
+            grep -qF 'one-job --handle "$HANDLE" --wait --config' runner-script.txt \
+              || { echo "FAIL: runner script lacks handle-aware one-job invocation" >&2; exit 1; }
+            grep -qF 'one-job --wait --config' runner-script.txt \
+              || { echo "FAIL: runner script lacks legacy one-job --wait fallback" >&2; exit 1; }
+            grep -qF -- '--handle "$HANDLE"' runner-script.txt \
+              || { echo "FAIL: runner script does not pass --handle \"\$HANDLE\"" >&2; exit 1; }
+
+            echo "fegies-ci nested-kvm guest passthrough: OK (initrd nixos.conf carries the option lines; marker in ExecStartPre exactly once; handle-aware one-job)"
             touch $out
           '';
 
-        # WORKSTREAM B: repo-scope plumbing — the slot wrapper exports the
-        # instance split (repo / numeric slot) plus per-repo credentials, and
-        # the register contract straddles BOTH endpoints (org default,
-        # repo-scoped when FEGIES_REPO handles it).
-        pool-repo-scoping = pkgs.runCommand "fegies-ci-pool-repo-scoping-check" {
-          nativeBuildInputs = [ pkgs.gnugrep pkgs.coreutils ];
-          execStart = testHost.config.systemd.services."fegies-ci-pool@".serviceConfig.ExecStart;
-          registerScript = ./lib/fegies-ci-register.sh;
-          atticing = testHost.config.systemd.services."fegies-ci-pool@".environment.FEGIES_ATTIC_ADM or "";
-        } ''
-          set -euo pipefail
-          wrapper="$(printf '%s' "$execStart" | cut -d' ' -f1)"
-          echo "slot wrapper: $wrapper"
+        # Repo-scope plumbing for the on-demand pool: the rendered dispatcher
+        # config carries the repos list (repo scoping enforced by the
+        # dispatcher from job repo_id + per-job attic token) and the
+        # jobTemplate carries org, cacheUrl and attic fields. The old shell
+        # scripts (lib/fegies-ci-register.sh / boot.sh / prune.sh) are gone.
+        pool-repo-scoping =
+          let
+            dispatchExec = toString testHost.config.systemd.services.fegies-ci-pool-dispatch.serviceConfig.ExecStart;
+            argv = lib.splitString " " dispatchExec;
+            cfgIdx = lib.lists.findFirstIndex (x: x == "--config") null argv;
+            dispatchConfigFile =
+              if cfgIdx == null then "" else builtins.readFile (builtins.elemAt argv (cfgIdx + 1));
+          in
+          pkgs.runCommand "fegies-ci-pool-repo-scoping-check" {
+            nativeBuildInputs = with pkgs; [ gnugrep coreutils jq ];
+            inherit dispatchConfigFile;
+            # Flake source is the git tree: these tracked files are deleted in
+            # the worktree (still in git history, hence absent from the store).
+            oldScriptsGone = if (
+              !(builtins.pathExists ./lib/fegies-ci-register.sh)
+              && !(builtins.pathExists ./lib/fegies-ci-boot.sh)
+              && !(builtins.pathExists ./lib/fegies-ci-prune.sh)
+              && !(builtins.pathExists ./modules/prune.nix)
+            ) then "true" else "false";
+          } ''
+            set -euo pipefail
 
-          # per-instance repo/slot split + per-repo credential + instance-ID
-          # ledger column landed in the wrapper
-          grep -q 'FEGIES_REPO=' "$wrapper"
-          grep -q 'FEGIES_SLOT_INSTANCE=' "$wrapper"
-          grep -q 'runner-token-' "$wrapper"
+            # old shell machinery deleted (replaced by the Rust launcher)
+            [ "$oldScriptsGone" = "true" ] \
+              || { echo "FAIL: old shell scripts / prune module still exist" >&2; exit 1; }
 
-          # register straddles org default + repo-scoped endpoint
-          grep -q '/api/v1/repos/' "$registerScript"
-          grep -q '/api/v1/orgs/' "$registerScript"
+            # config JSON: org + repos list ({name, slots} per repo)
+            printf '%s\n' "$dispatchConfigFile" > cfg.json
+            jq -e '.org == "fegies"' cfg.json >/dev/null \
+              || { echo "FAIL: config org" >&2; exit 1; }
+            jq -e '.repos == [{"name":"project-slack","slots":2},{"name":"projectMercury","slots":1}]' cfg.json >/dev/null \
+              || { echo "FAIL: config repos: $(jq -c .repos cfg.json)" >&2; exit 1; }
 
-          # attic env wired into the pool units (atticCache enabled above)
-          test -n "$atticing"
-          echo "pool attic env: $atticing (repo-scoped, guest-side URLs via pool.atticServerUrl)"
-          touch $out
-        '';
+            # jobTemplate: cacheUrl, attic fields (atticCache enabled in testHost), credentials names
+            jq -e '.jobTemplate.cacheUrl == "http://10.0.2.2:4127/"' cfg.json >/dev/null \
+              || { echo "FAIL: jobTemplate.cacheUrl missing" >&2; exit 1; }
+            jq -e '.jobTemplate.attic.serverUrl == "http://10.0.2.2:4130"' cfg.json >/dev/null \
+              || { echo "FAIL: jobTemplate.attic.serverUrl wrong" >&2; exit 1; }
+            jq -e '.jobTemplate.attic.adm | endswith("/bin/atticd-atticadm")' cfg.json >/dev/null \
+              || { echo "FAIL: jobTemplate.attic.adm wrong" >&2; exit 1; }
+            jq -e '.jobTemplate.attic.keyFile | length > 0' cfg.json >/dev/null \
+              || { echo "FAIL: jobTemplate.attic.keyFile wrong" >&2; exit 1; }
+            jq -e '.jobTemplate.credentials == {"runnerToken":"runner-token","cacheSecret":"cache-secret"}' cfg.json >/dev/null \
+              || { echo "FAIL: jobTemplate.credentials wrong" >&2; exit 1; }
+            jq -e '.jobTemplate.image.squashfs | endswith("/system.squashfs")' cfg.json >/dev/null \
+              || { echo "FAIL: jobTemplate.image.squashfs wrong" >&2; exit 1; }
+
+            echo "fegies-ci pool repo-scoping (dispatcher config + jobTemplate): OK"
+            touch $out
+          '';
 
         # Sandbox-safe subset of an attic round-trip (the mission's
         # atticd-roundtrip, minus the one half the build sandbox cannot do):

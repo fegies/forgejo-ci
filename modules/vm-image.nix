@@ -6,14 +6,14 @@
 #
 # WORKSTREAM C — direct-kernel boot on a squashfs store + per-job overlay:
 #
-# The VM does not have a bootable disk anymore. lib/fegies-ci-boot.sh boots
+# The VM does not have a bootable disk anymore. fegies-ci-run (lib/fegies-ci-dispatch)
 #   -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
 #   -drive system.squashfs (read-only virtio disk, the store's lower layer)
-#   -drive nix-upper.qcow2 (ext4 upper of the root overlay, mkfs'd in initrd)
-#   -drive tmp.qcow2 / repo.qcow2 (per-job ext4 disks, mkfs'd in initrd)
+#   -drive upper.raw (sparse raw ext4 upper of the root overlay, mkfs'd in initrd)
+#   -drive tmp.raw / repo.raw (sparse raw per-job ext4 disks, mkfs'd in initrd)
 # The three per-job disks are ext4-formatted in the INITRD (see
 # boot.initrd.systemd.services.fegies-disks-init below) — they are
-# *guaranteed fresh artifacts* (the boot script creates the files fresh per
+# *guaranteed fresh artifacts* (the launcher creates the files fresh per
 # job), so formatting is idempotent via an existing-fs check only.
 #
 # ROOT LAYOUT (single overlayfs over the whole /nix tree):
@@ -129,7 +129,7 @@ let
   seed = "/sys/firmware/qemu_fw_cfg/by_name/${cfg.seedName}/raw";
 
   # Disks are bound by /dev/disk/by-id/virtio-<serial> — every drive in
-  # lib/fegies-ci-boot.sh carries qemu serial= (stable regardless of the
+  # fegies-ci-run (lib/fegies-ci-dispatch) carries qemu serial= (stable regardless of the
   # virtio enumeration order, incl. the RO lower-store disk).
   storeDisk = "/dev/disk/by-id/virtio-fegies-store";
   upperDisk = "/dev/disk/by-id/virtio-fegies-upper";
@@ -301,7 +301,12 @@ in
     seedName = mkOption {
       type = types.str;
       default = "opt/org.fegies/ci-seed";
-      description = "fw_cfg name under which the pool injects the seed JSON (forgejo_url, uuid, token, cache_url, cache_secret).";
+      description = ''
+        fw_cfg name under which the pool injects the seed JSON
+        (forgejo_url, uuid, token, cache_url, cache_secret, optional handle,
+        optional nix_cache_url/nix_cache_token/nix_cache_name/
+        nix_cache_public_key).
+      '';
     };
 
     labels = mkOption {
@@ -316,7 +321,7 @@ in
     timeout = mkOption {
       type = types.str;
       default = "2h";
-      description = "Per-job timeout. Must stay below the pool slot's RuntimeMaxSec.";
+      description = "Per-job timeout. Must stay below the pool VM RuntimeMaxSec (pool.runtimeMaxSec, default 2h30m).";
     };
 
     fetchInterval = mkOption {
@@ -372,7 +377,7 @@ in
 
   config = mkIf cfg.enable {
     # ── direct-kernel boot (WORKSTREAM C) ─────────────────────────────────
-    # No bootloader: lib/fegies-ci-boot.sh boots -kernel/-initrd directly
+    # No bootloader: fegies-ci-run (lib/fegies-ci-dispatch) boots -kernel/-initrd directly
     # (see modules/pool.nix + lib/mk-runner-image.nix for the layout).
     boot.loader.grub.enable = false;
     # Nothing is partitioned; growPartition is moot without a root disk.
@@ -678,6 +683,12 @@ in
           RUNNER_UUID="$(jq -r .uuid ${seed})"
           RUNNER_TOKEN="$(jq -r .token ${seed})"
           CACHE_URL="$(jq -r .cache_url ${seed})"
+          # Optional job handle (Forgejo 15+ job attempt): when present the
+          # runner asks for THAT specific job attempt (FetchSingleTask via
+          # `one-job --handle`); absent/empty ⇒ legacy --wait behavior
+          # (backward compatible with e2e/tests).
+          HANDLE="$(jq -r '.handle // empty' ${seed})"
+          echo "fegies-ci: seed handle=$HANDLE" >&2
           ATTIC_URL="$(jq -r '.nix_cache_url // empty' ${seed})"
           ATTIC_TOKEN="$(jq -r '.nix_cache_token // empty' ${seed})"
           ATTIC_NAME="$(jq -r '.nix_cache_name // empty' ${seed})"
@@ -756,9 +767,16 @@ in
           fi
 
           set +e
-          # --wait: poll until a job is assigned (idle slots are eventually
-          # recycled by the pool's RuntimeMaxSec).
-          ${lib.getExe cfg.package} one-job --wait --config "$config"
+          # --wait: poll until a job is assigned (or, with HANDLE present, a
+          # specific job attempt requested). A handle from the seed is passed
+          # as `--handle <h>`; when missing/empty ONLY the legacy `--wait`
+          # form is used (never `--handle ""`). Idle slots are eventually
+          # recycled by the pool's RuntimeMaxSec.
+          if [ -n "$HANDLE" ]; then
+            ${lib.getExe cfg.package} one-job --handle "$HANDLE" --wait --config "$config"
+          else
+            ${lib.getExe cfg.package} one-job --wait --config "$config"
+          fi
           rc=$?
           set -e
 

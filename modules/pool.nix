@@ -1,32 +1,41 @@
-# Host-side pool of per-job runner VMs.
+# Host-side on-demand runner pool.
 #
-# WORKSTREAM B: the pool is PER-REPO. Each configured repo
-# (`fegies.ci.pool.repos`) gets its own warm-pool slots, registered through
-# the repo-scoped registration API with a repo-pinned PAT — a slot can only
-# ever pick up that repo's jobs, and its VM seed carries attic cache fields
-# scoped to that same repo (see modules/attic-cache.nix). systemd instances
-# are encoded `fegies-ci-pool@<repo>.<n>` (repo names exclude `.` by option
-# validation, so the wrapper can split `repo.slot` on the dot).
+# One org-wide dispatcher (`fegies-ci-pool-dispatch.service`) polls Forgejo's
+# org jobs list and starts one ephemeral per-job VM service instance per
+# waiting job:
 #
-# Each slot (systemd template instance) registers an *ephemeral* Forgejo
-# runner via the v15 HTTP API, boots a per-job VM with that seed, and recycles
-# once the VM exits (Forgejo de-registers the runner server-side after the
-# job).
+#   fegies-ci-pool-dispatch.service        (User=fegies-ci-pool, polls
+#                                           GET /orgs/{org}/actions/runners/jobs,
+#                                           D-Bus UnitRemoved wake-ups, polkit-
+#                                           granted systemctl start/stop of
+#                                           fegies-ci-pool@*.service)
+#     └─ fegies-ci-pool@<repo>.<handle>.service   (template, one instance
+#                                                 per job, qemu is PID 1)
+#           └─ ExecStart = <fegies-ci-dispatch>/bin/fegies-ci-run %i
+#                 ├─ read /var/lib/fegies-ci-pool/jobs/<instance>/job.json
+#                 ├─ register ephemeral org runner (POST, handle → seed)
+#                 ├─ mint repo-scoped attic token (if attic enabled)
+#                 ├─ create sparse raw disks (upper/tmp/repo), write seed.json
+#                 └─ exec qemu-system-x86_64 (direct kernel, raw drives)
 #
-# The slot unit is deliberately thin: ExecStart is a wrapper that resolves %i,
-# prepares the work/state directories and `exec`s the plain shell scripts in
-# lib/ (fegies-ci-register.sh → fegies-ci-boot.sh). Those files are
-# env-parametrized on purpose — the tests/e2e harness runs them standalone
-# with the same env contract — so all option values are wired as unit-level
-# environment variables here, and no nix-store path leaks into the scripts.
+# There are NO per-repo × slot want-links: the template is never started at
+# boot, the dispatcher starts/stops instances on demand. Memory/concurrency
+# admission (per-repo slots, maxConcurrent, MemAvailable ≥ minFreeMiB) and
+# orphan runner / stale job-dir sweeps all live in the dispatcher loop
+# (lib/fegies-ci-dispatch); no persistent dispatcher state, no prune/reset
+# timers.
 #
-# The org API token never leaves the host: it enters the unit via
-# LoadCredential and its only consumer is the registration curl. Repo PATs
-# (one per repo entry) ride along as their own LoadCredentials.
-#
-# NOTE: scripts + slot wiring verified against the mock Forgejo (tests/ + the
-# e2e harness — register, boot, poll, poweroff); register against a REAL
-# Forgejo (incl. PAT scopes) remains a docs/PLAN.md §7 gate before production.
+# Secrets: long-lived host tokens never enter a VM and only enter the units
+# that need them via LoadCredential:
+#   - `runner-token` (org PAT, `fegies.ci.pool.forgejo.runnerTokenFile`):
+#     ephemeral org runner registration, loaded by the slot template;
+#   - `cache-secret` (`fegies.ci.pool.cacheSecretFile`): Actions cache HMAC
+#     secret, loaded by the slot template;
+#   - `fegies-ci-dispatch-token` (`fegies.ci.pool.dispatchTokenFile`):
+#     read-only org PAT for the jobs list + repo map + orphan cleanup,
+#     loaded by the dispatcher unit only.
+# The job's `credentials` field carries credential *names* (resolved by the
+# launcher from `$CREDENTIALS_DIRECTORY`), never paths or values.
 
 {
   config,
@@ -37,11 +46,9 @@
 
 let
   inherit (lib)
-    concatMap
     mkIf
     mkOption
     optionalAttrs
-    range
     toString
     types
     ;
@@ -57,76 +64,94 @@ let
   # added only when BOTH nestedKvm.enable and pool.enable. `or false`
   # keeps this module evaluable without fegies.ci.nestedKvm imported.
   nestedKvmEnabled = config.fegies.ci.nestedKvm.enable or false;
+  # Cross-module: runner VM labels (modules/vm-image.nix). `or` keeps this
+  # module evaluable if vm-image is not imported; bare labels for the
+  # dispatcher strip any `:backend` suffix (done silently by the Rust side
+  # too — we pass the raw list so the value is visible in the config JSON).
+  runnerVmLabels = config.fegies.ci.runnerVm.labels or [ "nixos-kvm:host" ];
 
-  # Plain shell scripts (all tools resolved via PATH inside them).
-  registerScript = ./../lib/fegies-ci-register.sh;
-  bootScript = ./../lib/fegies-ci-boot.sh;
+  # Job directory layout: `<statedir>/jobs/<repo>.<handle>` with
+  # job.json, seed.json, upper.raw, tmp.raw, repo.raw, ga.sock, monitor.sock.
+  statedir = "/var/lib/fegies-ci-pool";
 
-  # Thin per-slot launcher: validate %i (<repo>.<n> — repo names carry no
-  # dot by option validation), prepare dirs, hand over to the two scripts
-  # with per-instance env. Everything else comes from the unit's
-  # `environment` (option values) or from the scripts' own defaults.
-  slotWrapper = pkgs.writeShellScript "fegies-ci-pool-slot" ''
-    set -euo pipefail
+  # Named credential files for the slot template: the launcher reads
+  # `$CREDENTIALS_DIRECTORY/runner-token` and `.../cache-secret`
+  # (JobConfig.credentials names, DEFAULT_*_CRED in lib/fegies-ci-dispatch).
+  # The dispatcher config uses the same `statedir` path and the same
+  # credential names in jobTemplate.credentials.
+  slotCredentials = [
+    "runner-token:${cfg.forgejo.runnerTokenFile}"
+    "cache-secret:${cfg.cacheSecretFile}"
+  ];
 
-    instance="''${1:-}"
-    if [[ ! "$instance" =~ ^[a-zA-Z0-9_-]+\.[0-9]+$ ]]; then
-      echo "fegies-ci: invalid instance '$instance' (must match ^[a-zA-Z0-9_-]+\.[0-9]+\$)" >&2
-      exit 1
-    fi
-    # Split on the dot: repo names have none (fegies.ci.pool.repos.name
-    # validates ^[a-zA-Z0-9_-]+$).
-    slot="''${instance##*.}"
-    repo="''${instance%.*}"
+  # Dispatcher config (DispatchConfigFile JSON schema in
+  # lib/fegies-ci-dispatch/src/dispatch.rs, camelCase, deny_unknown_fields
+  # on RepoSlot). Rendered to an immutable store file and passed via
+  # `--config <store path>` in ExecStart. No secrets here — only credential
+  # *names* and non-secret system paths.
+  dispatchConfigFile = pkgs.writeText "fegies-ci-pool-dispatch.json" (
+    builtins.toJSON (
+      {
+        forgejoUrl = cfg.forgejo.url;
+        org = cfg.forgejo.org;
+        labels = runnerVmLabels;
+        repos = map (r: { name = r.name; slots = r.slots; }) cfg.repos;
+        dispatchTokenCredential = "fegies-ci-dispatch-token";
+        pollIntervalSecs = cfg.pollIntervalSeconds;
+        claimTimeoutSecs = cfg.claimTimeoutSeconds;
+        diskGraceSecs = cfg.diskGraceSeconds;
+        minFreeMiB = cfg.minFreeMiB;
+        maxLaunchesPerHandle = cfg.maxLaunchesPerHandle;
+        statedir = statedir;
+        dryRun = cfg.dryRun;
+        jobTemplate = {
+          org = cfg.forgejo.org;
+          forgejoUrl = cfg.forgejo.url;
+          credentials = {
+            runnerToken = "runner-token";
+            cacheSecret = "cache-secret";
+          };
+          cacheUrl = cfg.cacheServerUrl;
+          image = {
+            squashfs = "${cfg.image}/system.squashfs";
+            kernel = "${cfg.image}/kernel";
+            initrd = "${cfg.image}/initrd";
+            kernelParams = "${cfg.image}/kernel-params";
+          };
+          cpuModel = cfg.cpu;
+          cpus = cfg.cpus;
+          memory = cfg.memory;
+          nixUpperDiskSize = cfg.nixUpperDiskSize;
+          tmpDiskSize = cfg.tmpDiskSize;
+          repoDiskSize = cfg.repoDiskSize;
+          qemu = lib.getExe' cfg.qemuPackage "qemu-system-x86_64";
+        }
+        // optionalAttrs atticEnabled {
+          attic = {
+            serverUrl = cfg.atticServerUrl;
+            keyFile = attic.keyFile;
+            adm = "${attic.admWrapper}/bin/atticd-atticadm";
+            validity = "9h";
+          };
+        };
+      }
+      // optionalAttrs (cfg.maxConcurrent != null) {
+        maxConcurrent = cfg.maxConcurrent;
+      }
+    )
+  );
 
-    workdir="''${FEGIES_WORKDIR:-/run/fegies-ci-pool}"
-    statedir="''${FEGIES_STATEDIR:-/var/lib/fegies-ci-pool}"
-    mkdir -p "$workdir" "$statedir"
-    chmod 700 "$workdir" "$statedir"
-
-    # Stale sockets from a previous slot run make qemu fail to bind its
-    # chardevices — always start from a clean slate.
-    rm -f "$workdir/ga-$instance.sock" "$workdir/monitor-$instance.sock"
-
-    # 1. Register an ephemeral runner + write the seed JSON (and ledger line).
-    #    Repo scope ⇒ the per-repo PAT credential and "fegies-ci-<repo>-<n>"
-    #    runner naming; FEGIES_SLOT stays the numeric slot (attic token
-    #    subject), FEGIES_SLOT_INSTANCE feeds the ledger's third column.
-    FEGIES_SLOT="$slot"
-    FEGIES_REPO="$repo"
-    FEGIES_SLOT_INSTANCE="$instance"
-    FEGIES_RUNNER_TOKEN_FILE="''${CREDENTIALS_DIRECTORY:-}/runner-token-$repo"
-    FEGIES_SEED_OUT="$workdir/seed-$instance.json"
-    FEGIES_LEDGER_FILE="$statedir/registered-runners"
-    "${registerScript}"
-
-    # 2. Boot the VM via direct kernel loading (system.squashfs lower +
-    #    per-job ext4 disks; sizes are pool options, files live per-slot in
-    #    the state dir like the old overlay naming). The boot script execs
-    #    qemu, so qemu ends up as PID 1 of this unit.
-    export FEGIES_SLOT
-    FEGIES_SEED="$FEGIES_SEED_OUT"
-    FEGIES_NIX_UPPER="$statedir/upper-$instance.qcow2"
-    FEGIES_TMP_DISK="$statedir/tmp-$instance.qcow2"
-    FEGIES_REPO_DISK="$statedir/repo-$instance.qcow2"
-    FEGIES_QEMU_GA_SOCKET="$workdir/ga-$instance.sock"
-    FEGIES_MONITOR_SOCKET="$workdir/monitor-$instance.sock"
-    FEGIES_VM_NAME="fegies-ci-$instance"
-    exec "${bootScript}"
-  '';
-
-  # Self-healing for burned StartLimitBurst: without it, a fail-loop (e.g.
-  # revoked token) leaves every slot dead until a human runs
-  # `systemctl reset-failed`.
-  resetScript = pkgs.writeShellScript "fegies-ci-pool-reset" ''
-    # systemctl itself expands the shell-style glob; `|| true` keeps the
-    # oneshot green when no slot is in failed state.
-    "${pkgs.systemd}/bin/systemctl" reset-failed 'fegies-ci-pool@*' || true
-  '';
+  # Host-wide VM memory ceiling: sum of the per-slot budgets next to the
+  # per-unit MemoryMax (slot memory + margin, same formula as the template).
+  # Backstop only — the dispatcher's admission logic enforces slots and
+  # per-repo/global caps first.
+  slotMemoryMaxMiB = cfg.memory + 512;
+  sliceMemoryMaxMiB = slotMemoryMaxMiB * (lib.foldl' (acc: r: acc + r.slots) 0 cfg.repos);
+  dispatchPkg = cfg.dispatchPackage;
 in
 {
   options.fegies.ci.pool = {
-    enable = lib.mkEnableOption "the per-job VM runner pool (ephemeral runners)";
+    enable = lib.mkEnableOption "the on-demand per-job VM runner pool";
 
     repos = mkOption {
       default = [ ];
@@ -135,48 +160,40 @@ in
           name = mkOption {
             type = types.strMatching "^[a-zA-Z0-9_-]+$";
             description = ''
-              Forgejo repository (must live under `forgejo.org`). No `.` is
-              allowed: the systemd instance is encoded `<repo>.<slot>` and the
-              slot wrapper splits on that dot.
+              Forgejo repository served by the pool (must live under
+              `forgejo.org`). No `.` is allowed: the systemd instance is
+              encoded `<repo>.<handle>` and the launcher splits on that dot.
+              This name is also the attic cache name (cache = repo name).
             '';
           };
           slots = mkOption {
             type = types.ints.positive;
             default = 1;
             description = ''
-              Warm-pool VM slots for this repo — the per-repo CI concurrency
-              budget (the org-wide `slots` option of the pre-WORKSTREAM-B pool
-              was superseded by this per-repo setting).
-            '';
-          };
-          runnerTokenFile = mkOption {
-            type = types.path;
-            description = ''
-              File containing a PAT scoped to THIS repo's Actions admin
-              (POST /api/v1/repos/{owner}/{repo}/actions/runners). Host-side
-              only, LoadCredential'ed as `runner-token-<repo>`; never enters
-              a VM.
+              Maximum concurrent VM slots for this repo — the per-repo CI
+              concurrency budget, enforced by the dispatcher.
             '';
           };
         };
       });
       description = ''
-        Repositories served by this pool, one warm-pool slot group each.
-        Every VM slot registers via the repo-scoped registration API with
-        repo-pinned credentials, so a VM can only ever pick up jobs for its
-        repo — and only that repo's attic cache
-        (fegies.ci.atticCache synthesizes its cache list from these names).
+        Repositories served by this pool, one slot budget each. Repo scoping
+        is enforced by the dispatcher (job `repo_id` → repo name) and by the
+        per-job attic token (`--pull <repo> --push <repo>`); no per-repo
+        Forgejo PATs are needed.
       '';
     };
 
-    autostart = mkOption {
-      type = types.bool;
-      default = true;
+    dispatchPackage = mkOption {
+      type = types.package;
+      default = pkgs.callPackage (./../lib/fegies-ci-dispatch/package.nix) { };
+      defaultText = "the fegies-ci-dispatch package (fegies-ci-run + fegies-ci-dispatch)";
       description = ''
-        Start one instance per repo × slot automatically at boot. systemd does
-        not auto-instantiate templates, so this adds the per-instance units
-        explicitly; set false to manage slots by hand (`systemctl start
-        fegies-ci-pool@<repo>.1`).
+        Package providing the `fegies-ci-run` launcher (slot template
+        ExecStart) and `fegies-ci-dispatch` dispatcher. Defaults to building
+        lib/fegies-ci-dispatch directly (same definition as the flake
+        package); a flake can plumb `self.packages.''${system}.fegies-ci-dispatch`
+        in to share the build.
       '';
     };
 
@@ -185,10 +202,9 @@ in
       description = ''
         Runner VM image, e.g. `fegies-ci.lib.mkRunnerImage { }` (a
         linkFarm-style derivation of the direct-kernel boot artifacts: see
-        lib/mk-runner-image.nix). The slot unit plumbers
-        `FEGIES_SQUASHFS`/`FEGIES_KERNEL`/`FEGIES_INITRD`/
-        `FEGIES_KERNEL_PARAMS` from its `system.squashfs` / `kernel` /
-        `initrd` / `kernel-params` entries.
+        lib/mk-runner-image.nix). The dispatcher's `jobTemplate.image`
+        points at its `system.squashfs` / `kernel` / `initrd` /
+        `kernel-params` entries.
       '';
     };
 
@@ -196,43 +212,53 @@ in
       type = types.str;
       default = "40G";
       description = ''
-        Logical (qcow2, sparse) size of the per-job NIX-UPPER disk — the
-        ext4 hosting the root overlay's upperdir/workdir (and with it
+        Logical (sparse raw) size of the per-job NIX-UPPER disk — the ext4
+        hosting the root overlay's upperdir/workdir (and with it
         /var/log/journal + the store GC whiteouts).
       '';
     };
     tmpDiskSize = mkOption {
       type = types.str;
       default = "16G";
-      description = "Logical size of the per-job /tmp disk (sparse).";
+      description = "Logical size of the per-job /tmp disk (sparse raw).";
     };
     repoDiskSize = mkOption {
       type = types.str;
       default = "8G";
-      description = "Logical size of the per-job runner workspace disk (sparse).";
+      description = "Logical size of the per-job runner workspace disk (sparse raw).";
     };
 
     forgejo = {
       url = mkOption {
         type = types.str;
         default = "https://gitea.fegies.me";
+        description = "Forgejo base URL (used for org jobs list / repo map / ephemeral org runner registration).";
       };
       org = mkOption {
         type = types.str;
         default = "fegies";
-        description = "Organization scope for runner registration (org- and repo-scoped endpoints both live under it).";
+        description = "Organization scope for runner registration and the jobs list (org-scoped endpoints).";
       };
       runnerTokenFile = mkOption {
         type = types.path;
         description = ''
-          Org API token for the HOST-side housekeeping keyed off this org:
-          fegies-ci-prune lists/deletes /api/v1/orgs/{org}/actions/runners —
-          the per-repo runner PATs below must not, so this stays separate.
-          TODO(verify): minimal token scopes (write:action / write:organization);
-          TODO(live): confirm an org-level runner list also includes repo-level
-          runners (the mock models it as such).
+          Org API token for the HOST-side ephemeral org runner registration
+          (`POST /orgs/{org}/actions/runners`, `ephemeral:true`) and
+          orphan-runner DELETE. Loaded by the slot template as the
+          `runner-token` credential; never enters a VM.
         '';
       };
+    };
+
+    dispatchTokenFile = mkOption {
+      type = types.path;
+      description = ''
+        Operator-provisioned read-only org PAT for the dispatcher's org jobs
+        list (`GET /orgs/{org}/actions/runners/jobs`), repo map
+        (`GET /orgs/{org}/repos`) and orphan listing. Loaded by
+        `fegies-ci-pool-dispatch.service` as the `fegies-ci-dispatch-token`
+        credential; never enters a VM.
+      '';
     };
 
     atticServerUrl = mkOption {
@@ -241,9 +267,9 @@ in
       description = ''
         Base URL of the fleet attic server as seen *from inside a job VM*
         (slirp gateway → host loopback) — must match
-        `fegies.ci.atticCache.port`. The pool only uses it to build the VM
-        seed's `nix_cache_url = <base>/<repo>`; no host-side process dials
-        it (the attic module's own bootstrap dials 127.0.0.1:port).
+        `fegies.ci.atticCache.port`. The dispatcher's `jobTemplate.attic`
+        uses it; the launcher builds the seed's `nix_cache_url =
+        <base>/<repo>`. Only wired when `fegies.ci.atticCache` is enabled.
       '';
     };
 
@@ -251,8 +277,9 @@ in
       type = types.path;
       description = ''
         File containing the shared cache HMAC secret — the same value the
-        `fegies.ci.cacheServer` runs with. Host-side only; enters VMs inside
-        the seed for the in-VM cache proxy (never visible to jobs).
+        `fegies.ci.cacheServer` runs with. Host-side only; loaded by the slot
+        template as `cache-secret` and enters VMs inside the seed for the
+        in-VM cache proxy (never visible to jobs).
       '';
     };
 
@@ -281,16 +308,103 @@ in
     memory = mkOption {
       type = types.ints.positive;
       default = 2048;
-      description = "RAM per VM, in MiB.";
+      description = "RAM per VM, in MiB. The slot unit's MemoryMax is this + 512 MiB (QEMU overhead).";
     };
 
     qemuPackage = mkOption {
       type = types.package;
       default = pkgs.qemu_kvm;
+      description = "QEMU package (only qemu-system-x86_64 is used; no qemu-img).";
+    };
+
+    # ── Dispatcher tuning ────────────────────────────────────────────────
+    pollIntervalSeconds = mkOption {
+      type = types.ints.positive;
+      default = 10;
+      description = "Seconds between org jobs-list polls (one request per tick). Also the sleep after D-Bus wake-up.";
+    };
+    claimTimeoutSeconds = mkOption {
+      type = types.ints.positive;
+      default = 60;
+      description = ''
+        A handle whose unit has been active (started) longer than this without
+        running is treated as blocked (needs:/concurrency held): the unit is
+        stopped and not counted against the caps.
+      '';
+    };
+    diskGraceSeconds = mkOption {
+      type = types.ints.positive;
+      default = 120;
+      description = "Age (seconds) after which a job dir with no live unit is swept (`fs::remove_dir_all`).";
+    };
+    minFreeMiB = mkOption {
+      type = types.ints.positive;
+      default = 1024;
+      description = "Host `MemAvailable` (MiB) required before the dispatcher admits a new job (memory admission gate).";
+    };
+    maxConcurrent = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      description = ''
+        Global cap on concurrently active VM units. `null` ⇒ sum of
+        `pool.repos[].slots`.
+      '';
+    };
+    maxLaunchesPerHandle = mkOption {
+      type = types.ints.positive;
+      default = 3;
+      description = "Per-handle launch retry cap (in-memory, per dispatcher process): a handle launched this many times without a unit being retained is skipped.";
+    };
+    dryRun = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Log dispatcher actions instead of executing them (log-only safety valve for first deployment).";
+    };
+    runtimeMaxSec = mkOption {
+      type = types.str;
+      default = "2h30m";
+      description = ''
+        Hard per-slot runtime cap (`RuntimeMaxSec` on `fegies-ci-pool@`): the
+        guest `fegies.ci.runnerVm.timeout` (default 2h) + boot margin. Must
+        stay ABOVE the guest job timeout so a long job is not cut off by
+        systemd; the dispatcher's claim timeout handles blocked jobs.
+      '';
+    };
+
+    vmsMemoryMax = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "12G";
+      description = ''
+        Hard memory ceiling for `fegies-ci-vms.slice`, the slice the slot
+        units run in (`MemoryMax` on the slice). `null` ⇒ sum over repos of
+        slots × (memory + 512 MiB) — the sum of the per-slot unit budgets.
+        A backstop next to the dispatcher's admission logic.
+      '';
     };
   };
 
   config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.repos != [ ];
+        message = "fegies.ci.pool.repos is empty — configure at least one {name, slots} entry.";
+      }
+      # Invariant: the per-job attic push token (validity "9h", pool.nix jobTemplate.attic)
+      # must outlive the slot unit's RuntimeMaxSec. Compare in seconds.
+      {
+        assertion =
+          let
+            unit = s: if lib.hasSuffix "h" s then 3600 * lib.toInt (lib.removeSuffix "h" s)
+                      else if lib.hasSuffix "m" s then 60 * lib.toInt (lib.removeSuffix "m" s)
+                      else if lib.hasSuffix "s" s then lib.toInt (lib.removeSuffix "s" s)
+                      else lib.toInt s;
+          in
+          !atticEnabled || unit "9h" > unit cfg.runtimeMaxSec;
+        message = "fegies.ci.pool.runtimeMaxSec (${cfg.runtimeMaxSec}) must be below the 9h attic token validity";
+      }
+    ];
+
     users.users.fegies-ci-pool = {
       isSystemUser = true;
       group = "fegies-ci-pool";
@@ -298,9 +412,13 @@ in
     };
     users.groups.fegies-ci-pool = { };
 
+    # ── Slot template: one ephemeral VM per job instance ─────────────────
     systemd.services."fegies-ci-pool@" = {
-      description = "Fegies CI runner VM slot %i (ephemeral runner, one job)";
-      wantedBy = [ "multi-user.target" ];
+      description = "Fegies CI runner VM %i (on-demand, one job, ephemeral runner)";
+      # NEVER wantedBy: the dispatcher starts instances on demand. In
+      # particular a failed instance must be re-launched (and retry-capped)
+      # by the dispatcher, not auto-restarted by systemd — hence no
+      # `Restart=` and no StartLimit-based reset timer.
       wants = [ "network-online.target" ];
       # Nested-KVM boot check (modules/nested-kvm.nix), when enabled: the
       # check is wanted+before multi-user.target; `requires` propagates its
@@ -316,90 +434,43 @@ in
         "fegies-ci-nested-kvm-check.service"
       ];
 
-      path = with pkgs; [
-        curl
-        jq
-      ];
-
-      # Option values are wired as env (the lib/*.sh scripts read exactly
-      # these names); the wrapper only adds per-repo/per-slot paths on top.
-      # FEGIES_WORKDIR / FEGIES_STATEDIR mirror the RuntimeDirectory /
-      # StateDirectory below. WORKSTREAM C: the four direct-kernel image
-      # artifacts come from the linkFarm-style image derivation
-      # (lib/mk-runner-image.nix).
-      environment = {
-        FEGIES_FORGEJO_URL = cfg.forgejo.url;
-        FEGIES_ORG = cfg.forgejo.org;
-        FEGIES_SQUASHFS = "${cfg.image}/system.squashfs";
-        FEGIES_KERNEL = "${cfg.image}/kernel";
-        FEGIES_INITRD = "${cfg.image}/initrd";
-        FEGIES_KERNEL_PARAMS = "${cfg.image}/kernel-params";
-        FEGIES_QEMU = "${lib.getExe' cfg.qemuPackage "qemu-system-x86_64"}";
-        FEGIES_QEMU_IMG = "${lib.getExe' cfg.qemuPackage "qemu-img"}";
-        FEGIES_CACHE_URL = cfg.cacheServerUrl;
-        FEGIES_NIX_UPPER_DISK_SIZE = cfg.nixUpperDiskSize;
-        FEGIES_TMP_DISK_SIZE = cfg.tmpDiskSize;
-        FEGIES_REPO_DISK_SIZE = cfg.repoDiskSize;
-        FEGIES_CPUS = toString cfg.cpus;
-        FEGIES_MEMORY = toString cfg.memory;
-        FEGIES_CPU = cfg.cpu;
-        FEGIES_WORKDIR = "/run/fegies-ci-pool";
-        FEGIES_STATEDIR = "/var/lib/fegies-ci-pool";
-      } // optionalAttrs atticEnabled {
-        # Attic (fegies.ci.atticCache enabled): mint a repo-scoped push/pull
-        # token at slot start. FEGIES_ATTIC_ADM is an atticd-atticadm
-        # wrapper (does network-free local signing; it loads
-        # fegies.ci.atticCache.secretFile per invocation so the RS256 secret
-        # never lands in this unit's env/payload); FEGIES_ATTIC_SERVER_URL
-        # is the GUEST-side base URL (slirp), see the atticServerUrl option.
-        FEGIES_ATTIC_ADM = "${attic.admWrapper}/bin/atticd-atticadm";
-        FEGIES_ATTIC_SERVER_URL = cfg.atticServerUrl;
-        FEGIES_ATTIC_KEY_FILE = attic.keyFile;
-        # FEGIES_ATTIC_TOKEN_VALIDITY deliberately not set here: the register
-        # script defaults to 9h, which must exceed the slot's 8h
-        # RuntimeMaxSec (see the invariant comment in
-        # lib/fegies-ci-register.sh).
-      };
-
       unitConfig = {
-        # A fail-loop (e.g. bad token) must not hammer the Forgejo API. If the
-        # burst is burned, fegies-ci-pool-reset.{service,timer} self-heal.
-        StartLimitIntervalSec = 300;
-        StartLimitBurst = 5;
+        # No systemd start-limit: a template is started per job handle by
+        # the dispatcher, which owns the retry policy (maxLaunchesPerHandle)
+        # and accounting. StartLimitIntervalSec = 0 keeps systemd from
+        # rate-limiting rapid start/stop cycles across distinct instances.
+        StartLimitIntervalSec = 0;
       };
 
+      # The launcher reads job.json + sys paths (image/kernel params/qemu/attic
+      # adm) written by the dispatcher; no shell tools are needed (registration
+      # is Rust/reqwest, attic minting runs the adm wrapper, qemu is exec'd
+      # absolute). FEGIES_STATEDIR defaults to /var/lib/fegies-ci-pool = the
+      # StateDirectory below.
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${slotWrapper} %i";
-        Restart = "always";
-        RestartSec = "10s";
-        # Slot budget: VM boot (~15 s) + idle wait (runner polls via --wait) +
-        # one full job (runner timeout below is 2 h). A RuntimeMaxSec stop
-        # also kills a running job — the accepted recycling trade-off
-        # (docs/PLAN.md §3/§5): fresh image/runner config per boot beats
-        # unbounded idle residency.
-        RuntimeMaxSec = "8h";
+        # `%i` is `<repo>.<handle-uuid>` — Instance::parse validates it.
+        ExecStart = "${dispatchPkg}/bin/fegies-ci-run %i";
+        # No Restart: failed units are relaunched (up to maxLaunchesPerHandle)
+        # by the dispatcher, which owns the retry policy and accounting.
+        RuntimeMaxSec = cfg.runtimeMaxSec;
+        # VMs live in the vm slice with a host-wide MemoryMax backstop; the
+        # dispatcher itself stays outside the slice (system.slice).
+        Slice = "fegies-ci-vms.slice";
         User = "fegies-ci-pool";
         Group = "fegies-ci-pool";
         StateDirectory = "fegies-ci-pool";
-        RuntimeDirectory = "fegies-ci-pool";
-        LoadCredential =
-          [
-            # Org token: housekeeping fallback (prune), not used by today's
-            # repo-scoped slot registrations — kept so an operator can run an
-            # org-scope slot by hand (wipe FEGIES_REPO from the unit env).
-            "runner-token:${cfg.forgejo.runnerTokenFile}"
-            "cache-secret:${cfg.cacheSecretFile}"
-          ]
-          # Repo-pinned PATs, one credential per configured repo (the wrapper
-          # resolves $CREDENTIALS_DIRECTORY/runner-token-<repo>).
-          ++ map (r: "runner-token-${r.name}:${r.runnerTokenFile}") cfg.repos;
+        StateDirectoryMode = "0700";
+        # Org runner token + cache HMAC secret. Per-repo PATs are gone:
+        # registration is org-scoped and repo-scoping rides the ephemeral
+        # token + job `repo_id` + repo-scoped attic token.
+        LoadCredential = slotCredentials;
         # File perms / resource caps: per-slot VM RAM must fit inside
-        # MemoryMax — bump together with fegies.ci.pool.memory.
+        # MemoryMax (pool.memory + 512 MiB QEMU overhead; MemoryHigh = +256).
         UMask = "0077";
         TasksMax = 512;
-        MemoryHigh = "3G";
-        MemoryMax = "4G";
+        MemoryHigh = "${toString (cfg.memory + 256)}M";
+        MemoryMax = "${toString slotMemoryMaxMiB}M";
         CapabilityBoundingSet = "";
         LimitNOFILE = 65536;
         RestrictAddressFamilies = [
@@ -413,44 +484,112 @@ in
         ProtectHome = true;
         ProtectSystem = "strict";
         ReadWritePaths = [
-          "/run/fegies-ci-pool"
-          "/var/lib/fegies-ci-pool"
+          statedir
         ];
-        # /dev/kvm is required — PrivateDevices must stay off.
+        # /dev/kvm is required — PrivateDevices must stay off. The slot needs
+        # no polkit grant: it runs as fegies-ci-pool and never calls
+        # systemctl (the dispatcher does).
       };
     };
 
-    # systemd does not auto-start template instances: `wantedBy` on the
-    # `@.service` template only installs the template. Add one want link per
-    # repo × slot so the warm pool of N VMs comes up with the system.
-    systemd.units = mkIf cfg.autostart (lib.listToAttrs (
-      concatMap
-        (repo: map
-          (i: lib.nameValuePair "fegies-ci-pool@${repo.name}.${toString i}.service" {
-            wantedBy = [ "multi-user.target" ];
-          })
-          (range 1 repo.slots))
-        cfg.repos
-    ));
+    # ── Dispatcher: org jobs list → start/stop slot instances ────────────
+    systemd.services.fegies-ci-pool-dispatch = {
+      description = "Fegies CI on-demand runner dispatcher (org jobs list → fegies-ci-pool@ instances)";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ]
+        ++ lib.optionals nestedKvmEnabled [
+          "fegies-ci-nested-kvm-check.service"
+        ];
+      requires = lib.optionals nestedKvmEnabled [
+        "fegies-ci-nested-kvm-check.service"
+      ];
 
-    systemd.services."fegies-ci-pool-reset" = {
-      description = "Reset failed state of fegies-ci-pool@ slots (self-heal burned StartLimitBurst)";
+      # systemd is the only external tool: `systemctl start/stop` on
+      # fegies-ci-pool@*.service (granted by the polkit rule below).
+      path = [ config.systemd.package ];
+
+      unitConfig = {
+        # Long-running poll loop: never wedge on a start limit.
+        StartLimitIntervalSec = 0;
+      };
+
       serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${resetScript}";
+        Type = "simple";
+        ExecStart = "${dispatchPkg}/bin/fegies-ci-dispatch --config ${dispatchConfigFile}";
+        # Restart on any exit; the loop is the retry policy.
+        Restart = "always";
+        RestartSec = "10s";
+        User = "fegies-ci-pool";
+        Group = "fegies-ci-pool";
+        StateDirectory = "fegies-ci-pool";
+        StateDirectoryMode = "0700";
+        # Read-only org PAT for the jobs list / repo map / orphan sweep.
+        LoadCredential = [ "fegies-ci-dispatch-token:${cfg.dispatchTokenFile}" ];
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        RestrictSUIDSGID = true;
+        CapabilityBoundingSet = "";
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        RestrictRealtime = true;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+          "AF_NETLINK"
+        ];
+        LimitNOFILE = 65536;
+        TasksMax = 64;
+        MemoryHigh = "48M";
+        MemoryMax = "64M";
+        ReadWritePaths = [
+          statedir
+        ];
+        # Needs to talk to systemd over the system bus (D-Bus UnitRemoved
+        # watcher + org.freedesktop.systemd1 manage-units via polkit).
       };
     };
 
-    systemd.timers."fegies-ci-pool-reset" = {
-      description = "Periodically reset failed state of fegies-ci-pool@ slots";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        Unit = "fegies-ci-pool-reset.service";
-        OnBootSec = "5min";
-        OnUnitActiveSec = "10min";
+    # ── Host-wide VM memory slice (hard ceiling) ─────────────────────────
+    systemd.slices."fegies-ci-vms" = {
+      description = "Fegies CI runner VMs (host-wide memory ceiling backstop)";
+      sliceConfig = {
+        MemoryMax = if cfg.vmsMemoryMax != null then cfg.vmsMemoryMax else "${toString sliceMemoryMaxMiB}M";
       };
     };
 
-    # TODO: on-demand booting by watching the Forgejo task list (idle cost).
+    # ── Polkit: grant fegies-ci-pool manage-units for fegies-ci-pool@* ──
+    #
+    # systemd checks org.freedesktop.systemd1.manage-units for StartUnit/
+    # StopUnit with the action details holding `unit` (the full unit name,
+    # e.g. fegies-ci-pool@repo.handle.service) and `verb` (start/stop). The
+    # rule allows ONLY subject.user == fegies-ci-pool, ONLY manage-units,
+    # ONLY units starting with `fegies-ci-pool@`, and ONLY start/stop verbs.
+    # Everything else falls through to the default polkit policy/decisions
+    # (rule returns undefined = abstain, never an explicit deny).
+    security.polkit.enable = true;
+    security.polkit.extraConfig = lib.mkAfter ''
+      // fegies-ci on-demand pool: the dispatcher manages fegies-ci-pool@
+      // instances only (start/stop; nothing else).
+      polkit.addRule(function(action, subject) {
+        if (action.id !== "org.freedesktop.systemd1.manage-units") return;
+        if (subject.user !== "fegies-ci-pool") return;
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (!unit || unit.indexOf("fegies-ci-pool@") !== 0) return;
+        if (verb !== "start" && verb !== "stop") return;
+        return polkit.Result.YES;
+      });
+    '';
   };
 }

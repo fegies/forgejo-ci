@@ -5,9 +5,9 @@
 # this module reads `config.fegies.ci.pool.repos` at eval, like the seed
 # builder does); the `fegies-ci-attic-bootstrap` oneshot creates the caches
 # and records each cache's PUBLIC key into ${keyFile}. Slot units then mint a
-# short-lived, pattern-scoped pull/push token per repo at registration time
-# and put it into the VM seed (lib/fegies-ci-register.sh); the guest turns
-# the fields into substituters + a post-build push hook (modules/vm-image.nix).
+# short-lived, pattern-scoped pull/push token per repo at job launch time
+# (lib/fegies-ci-dispatch fegies-ci-run) and put it into the VM seed; the guest
+# turns the fields into substituters + a post-build push hook (modules/vm-image.nix).
 #
 # Host-header finding (verified against attic's source at the 26.11 pin's
 # vendored commit 7a19204df10d606c5070e6bb72615c3461900c05):
@@ -42,7 +42,8 @@ let
   localUrl = "http://${listenAddr}";
 
   # NDJSON lines {"cache": "<repo>", "public_key": "<name>:<b64>"} — parsed
-  # per line by lib/fegies-ci-register.sh (jq) to fill nix_cache_public_key.
+  # per line by the launcher (lib/fegies-ci-dispatch) to fill
+  # nix_cache_public_key.
   defaultKeyFile = "/var/lib/fegies-attic/cache-keys";
 
   # The config atticadm signs tokens against. Same settings the atticd
@@ -245,7 +246,7 @@ in
       type = lib.types.package;
       default = admWrapper;
       defaultText = "unit-safe atticd-atticadm wrapper (loads the secret env file per invocation; no systemd-run)";
-      description = "atticd-atticadm make-token-compatible executable the slot units use (see lib/fegies-ci-register.sh FEGIES_ATTIC_ADM).";
+      description = "atticd-atticadm make-token-compatible executable the slot launcher uses (jobTemplate.attic.adm).";
     };
   };
 

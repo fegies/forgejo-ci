@@ -1,0 +1,528 @@
+//! Shared types and pure helpers for the fegies-ci on-demand runner pool.
+//!
+//! Used by both binaries:
+//! - `fegies-ci-run`: per-job launcher (replaces fegies-ci-register.sh + fegies-ci-boot.sh)
+//! - `fegies-ci-dispatch`: dispatcher loop (slice 2)
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub mod dispatch;
+
+pub const DEFAULT_ORG: &str = "fegies";
+pub const DEFAULT_RUNNER_TOKEN_CRED: &str = "runner-token";
+pub const DEFAULT_CACHE_SECRET_CRED: &str = "cache-secret";
+pub const DEFAULT_CACHE_URL: &str = "http://10.0.2.2:4127/";
+pub const DEFAULT_CPU_MODEL: &str = "host";
+pub const DEFAULT_CPUS: u32 = 4;
+pub const DEFAULT_MEMORY_MIB: u32 = 2048;
+pub const DEFAULT_UPPER_DISK_SIZE: &str = "40G";
+pub const DEFAULT_TMP_DISK_SIZE: &str = "16G";
+pub const DEFAULT_REPO_DISK_SIZE: &str = "8G";
+pub const DEFAULT_QEMU: &str = "qemu-system-x86_64";
+pub const DEFAULT_ATTIC_VALIDITY: &str = "9h";
+pub const DEFAULT_ATTIC_KEY_FILE: &str = "/var/lib/fegies-attic/cache-keys";
+pub const DEFAULT_ATTIC_ADM: &str = "atticd-atticadm";
+pub const DEFAULT_STATEDIR: &str = "/var/lib/fegies-ci-pool";
+
+/// Per-job configuration written by the dispatcher to
+/// `<job-dir>/job.json`.
+///
+/// `forgejo_url` is the host-view URL: the launcher uses it for the runner
+/// registration API call. The seed written into the guest normally carries the
+/// same URL (production serves one public URL to both sides). When the host and
+/// guest views differ (the e2e harness: host `127.0.0.1:<port>`, guest slirp
+/// alias `10.0.2.2:<port>`), `forgejo_guest_url` overrides the seed's
+/// `forgejo_url`; unset/empty ⇒ `forgejo_url` is used for both.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobConfig {
+    /// Filled by the dispatcher from the instance; optional in the template.
+    #[serde(default)]
+    pub repo: String,
+    /// Filled by the dispatcher from the instance; optional in the template.
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub runner_name: Option<String>,
+    /// Host-view Forgejo URL (launcher registration API call). Required in
+    /// the final `job.json`; the dispatcher validates the template carries it.
+    #[serde(default)]
+    pub forgejo_url: String,
+    /// Optional guest-view Forgejo URL (seed's `forgejo_url`). Empty/absent ⇒
+    /// same as `forgejo_url`.
+    #[serde(default)]
+    pub forgejo_guest_url: Option<String>,
+    #[serde(default = "default_org")]
+    pub org: String,
+    #[serde(default = "Credentials::default")]
+    pub credentials: Credentials,
+    #[serde(default = "default_cache_url")]
+    pub cache_url: String,
+    pub image: ImageConfig,
+    #[serde(default = "default_cpu_model")]
+    pub cpu_model: String,
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_memory")]
+    pub memory: u32,
+    #[serde(default = "default_upper_disk_size")]
+    pub nix_upper_disk_size: String,
+    #[serde(default = "default_tmp_disk_size")]
+    pub tmp_disk_size: String,
+    #[serde(default = "default_repo_disk_size")]
+    pub repo_disk_size: String,
+    #[serde(default = "default_qemu")]
+    pub qemu: String,
+    #[serde(default)]
+    pub attic: Option<AtticConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Credentials {
+    /// LoadCredential *name* (not a path) of the org runner registration token.
+    #[serde(default = "default_runner_token_cred")]
+    pub runner_token: String,
+    /// LoadCredential *name* of the cache HMAC secret.
+    #[serde(default = "default_cache_secret_cred")]
+    pub cache_secret: String,
+}
+
+impl Default for Credentials {
+    fn default() -> Self {
+        Credentials {
+            runner_token: default_runner_token_cred(),
+            cache_secret: default_cache_secret_cred(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageConfig {
+    pub squashfs: PathBuf,
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub kernel_params: PathBuf,
+}
+
+/// Attic nix-cache config. Present ⇒ mint a per-job token; missing pieces
+/// (token or cache public key) keep the seed attic-free (all-or-nothing).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtticConfig {
+    /// Base URL of the attic server as seen from the job VM.
+    pub server_url: String,
+    /// Attic cache name; default is the job's repo name.
+    #[serde(default)]
+    pub cache: Option<String>,
+    #[serde(default = "default_attic_key_file")]
+    pub key_file: PathBuf,
+    #[serde(default = "default_attic_adm")]
+    pub adm: String,
+    #[serde(default = "default_attic_validity")]
+    pub validity: String,
+}
+
+impl AtticConfig {
+    pub fn cache_name(&self, repo: &str) -> String {
+        match &self.cache {
+            Some(c) if !c.is_empty() => c.clone(),
+            _ => repo.to_string(),
+        }
+    }
+    /// Seed's `nix_cache_url`: `{server_url without trailing slash}/{cache}`.
+    pub fn nix_cache_url(&self, repo: &str) -> String {
+        format!("{}/{}", self.server_url.trim_end_matches('/'), self.cache_name(repo))
+    }
+}
+
+fn default_org() -> String { DEFAULT_ORG.to_string() }
+fn default_cache_url() -> String { DEFAULT_CACHE_URL.to_string() }
+fn default_cpu_model() -> String { DEFAULT_CPU_MODEL.to_string() }
+fn default_cpus() -> u32 { DEFAULT_CPUS }
+fn default_memory() -> u32 { DEFAULT_MEMORY_MIB }
+fn default_upper_disk_size() -> String { DEFAULT_UPPER_DISK_SIZE.to_string() }
+fn default_tmp_disk_size() -> String { DEFAULT_TMP_DISK_SIZE.to_string() }
+fn default_repo_disk_size() -> String { DEFAULT_REPO_DISK_SIZE.to_string() }
+fn default_qemu() -> String { DEFAULT_QEMU.to_string() }
+fn default_runner_token_cred() -> String { DEFAULT_RUNNER_TOKEN_CRED.to_string() }
+fn default_cache_secret_cred() -> String { DEFAULT_CACHE_SECRET_CRED.to_string() }
+fn default_attic_key_file() -> PathBuf { PathBuf::from(DEFAULT_ATTIC_KEY_FILE) }
+fn default_attic_adm() -> String { DEFAULT_ATTIC_ADM.to_string() }
+fn default_attic_validity() -> String { DEFAULT_ATTIC_VALIDITY.to_string() }
+
+impl JobConfig {
+    pub fn runner_name(&self) -> String {
+        match &self.runner_name {
+            Some(n) if !n.is_empty() => n.clone(),
+            _ => format!("fegies-ci-{}-{}", self.repo, self.handle),
+        }
+    }
+    /// URL written to the seed's `forgejo_url`: the guest-view override when
+    /// set and non-empty, else the host-view `forgejo_url`.
+    pub fn seed_forgejo_url(&self) -> String {
+        match &self.forgejo_guest_url {
+            Some(u) if !u.is_empty() => u.clone(),
+            _ => self.forgejo_url.clone(),
+        }
+    }
+}
+
+/// Parsed instance name `<repo>.<handle>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance {
+    pub repo: String,
+    pub handle: String,
+}
+
+impl Instance {
+    pub fn parse(s: &str) -> Result<Self> {
+        let (repo, handle) = s
+            .split_once('.')
+            .ok_or_else(|| anyhow!("invalid instance '{s}': expected <repo>.<handle>"))?;
+        if repo.is_empty() || !repo.chars().all(is_repo_char) {
+            bail!("invalid instance '{s}': repo '{repo}' must match ^[a-zA-Z0-9_-]+$");
+        }
+        if handle.is_empty() || !handle.chars().all(is_handle_char) {
+            bail!("invalid instance '{s}': handle '{handle}' must match ^[0-9a-zA-Z_-]+$");
+        }
+        Ok(Instance { repo: repo.to_string(), handle: handle.to_string() })
+    }
+    pub fn to_string(&self) -> String {
+        format!("{}.{}", self.repo, self.handle)
+    }
+}
+
+fn is_repo_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+fn is_handle_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Job directory: `$FEGIES_STATEDIR/jobs/<instance>`.
+pub fn job_dir(statedir: &Path, instance: &str) -> PathBuf {
+    statedir.join("jobs").join(instance)
+}
+
+/// Load and parse `job.json` from a job dir, then validate repo/handle
+/// consistency against the instance name.
+pub fn load_job(job_dir: &Path, instance: &Instance) -> Result<JobConfig> {
+    let path = job_dir.join("job.json");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let cfg: JobConfig = serde_json::from_str(&text)
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    if cfg.repo != instance.repo {
+        bail!("job.json repo '{}' does not match instance repo '{}'", cfg.repo, instance.repo);
+    }
+    if cfg.handle != instance.handle {
+        bail!("job.json handle '{}' does not match instance handle '{}'", cfg.handle, instance.handle);
+    }
+    Ok(cfg)
+}
+
+/// Validate that the four image artifacts exist.
+pub fn validate_artifacts(cfg: &JobConfig) -> Result<()> {
+    for p in [
+        &cfg.image.squashfs,
+        &cfg.image.kernel,
+        &cfg.image.initrd,
+        &cfg.image.kernel_params,
+    ] {
+        if !p.exists() {
+            bail!("image artifact missing: {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+/// Parse a disk size like `40G` / `16M` / `512K` / `1T` / `123` (bytes).
+/// Binary 1024-based suffixes (G = GiB), like qemu-img does.
+pub fn parse_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("empty disk size");
+    }
+    let last = s.chars().last().unwrap();
+    let (num, mult) = match last.to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1024u64),
+        'M' => (&s[..s.len() - 1], 1024u64.pow(2)),
+        'G' => (&s[..s.len() - 1], 1024u64.pow(3)),
+        'T' => (&s[..s.len() - 1], 1024u64.pow(4)),
+        _ => (s, 1u64),
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("invalid disk size '{s}'"))?;
+    n.checked_mul(mult).ok_or_else(|| anyhow!("disk size overflow '{s}'"))
+}
+
+/// A single seed JSON object written to `<job-dir>/seed.json` (0600).
+///
+/// Attic fields are all-or-nothing: either all four are present or none.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Seed {
+    pub forgejo_url: String,
+    pub uuid: String,
+    pub token: String,
+    pub cache_url: String,
+    pub cache_secret: String,
+    pub handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_cache_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_cache_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_cache_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_cache_public_key: Option<String>,
+}
+
+/// Attic seed fields, populated only when both token and public key exist.
+#[derive(Debug, Clone)]
+pub struct AtticSeed {
+    pub url: String,
+    pub token: String,
+    pub name: String,
+    pub public_key: String,
+}
+
+/// Build the seed. `attic` is `None` unless both token AND public key were
+/// obtained (caller enforces all-or-nothing; this also verifies non-empty).
+pub fn build_seed(
+    cfg: &JobConfig,
+    uuid: &str,
+    token: &str,
+    cache_secret: &str,
+    attic: Option<AtticSeed>,
+) -> Seed {
+    let attic = attic.filter(|a| !a.token.is_empty() && !a.public_key.is_empty());
+    Seed {
+        forgejo_url: cfg.seed_forgejo_url(),
+        uuid: uuid.to_string(),
+        token: token.to_string(),
+        cache_url: cfg.cache_url.clone(),
+        cache_secret: cache_secret.to_string(),
+        handle: cfg.handle.clone(),
+        nix_cache_url: attic.as_ref().map(|a| a.url.clone()),
+        nix_cache_token: attic.as_ref().map(|a| a.token.clone()),
+        nix_cache_name: attic.as_ref().map(|a| a.name.clone()),
+        nix_cache_public_key: attic.as_ref().map(|a| a.public_key.clone()),
+    }
+}
+
+/// Parse the NDJSON cache-keys file: lines of `{cache, public_key}`; return
+/// the public key for the first matching entry with a non-empty string key.
+pub fn lookup_public_key(ndjson: &str, cache: &str) -> Option<String> {
+    for line in ndjson.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v.get("cache").and_then(|c| c.as_str()) == Some(cache) {
+            if let Some(pk) = v.get("public_key").and_then(|p| p.as_str()) {
+                if !pk.is_empty() {
+                    return Some(pk.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Registration response shape from Forgejo (`RegisterRunnerResponse`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisterResponse {
+    pub id: serde_json::Value,
+    pub uuid: String,
+    pub token: String,
+}
+
+/// Build the QEMU argv for a job. `job_dir` holds seed.json, disks, sockets.
+/// Exact equivalent of lib/fegies-ci-boot.sh's argv, with raw sparse disks
+/// (no qcow2, no discard=unmap).
+pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<String>> {
+    let append = std::fs::read_to_string(&cfg.image.kernel_params)
+        .with_context(|| format!("cannot read kernel params {}", cfg.image.kernel_params.display()))?;
+    // The shell script uses "$(cat …)" which strips trailing newlines.
+    let append = append.trim_end_matches('\n');
+    // Also strip trailing \r if CRLF? Shell strips newlines only; keep parity.
+
+    let upper = job_dir.join("upper.raw");
+    let tmp = job_dir.join("tmp.raw");
+    let repo = job_dir.join("repo.raw");
+    let seed = job_dir.join("seed.json");
+    let ga_sock = job_dir.join("ga.sock");
+    let mon_sock = job_dir.join("monitor.sock");
+
+    let cmd: Vec<String> = vec![
+        cfg.qemu.clone(),
+        "-enable-kvm".into(),
+        "-cpu".into(), cfg.cpu_model.clone(),
+        "-smp".into(), cfg.cpus.to_string(),
+        "-m".into(), cfg.memory.to_string(),
+        "-name".into(), format!("fegies-ci-{instance}"),
+        "-kernel".into(), cfg.image.kernel.display().to_string(),
+        "-initrd".into(), cfg.image.initrd.display().to_string(),
+        "-append".into(), append.to_string(),
+        "-drive".into(), format!("file={},if=none,read-only=on,format=raw,id=sqfs-lower", cfg.image.squashfs.display()),
+        "-device".into(), "virtio-blk-pci,drive=sqfs-lower,serial=fegies-store".into(),
+        "-drive".into(), format!("file={},if=none,format=raw,id=disk-upper", upper.display()),
+        "-device".into(), "virtio-blk-pci,drive=disk-upper,serial=fegies-upper".into(),
+        "-drive".into(), format!("file={},if=none,format=raw,id=disk-tmp", tmp.display()),
+        "-device".into(), "virtio-blk-pci,drive=disk-tmp,serial=fegies-tmp".into(),
+        "-drive".into(), format!("file={},if=none,format=raw,id=disk-repo", repo.display()),
+        "-device".into(), "virtio-blk-pci,drive=disk-repo,serial=fegies-repo".into(),
+        "-nic".into(), "user,model=virtio-net-pci".into(),
+        "-fw_cfg".into(), format!("name=opt/org.fegies/ci-seed,file={}", seed.display()),
+        "-nographic".into(),
+        "-device".into(), "virtio-serial-pci".into(),
+        "-chardev".into(), format!("socket,id=fegies-ga,server=on,wait=off,path={}", ga_sock.display()),
+        "-device".into(), "virtserialport,chardev=fegies-ga,name=org.qemu.guest_agent.0".into(),
+        "-monitor".into(), format!("unix:{},server=on,wait=off", mon_sock.display()),
+    ];
+    // ga + monitor sockets are always included (job dirs are short paths).
+    Ok(cmd)
+}
+
+/// Create/truncate a sparse raw file of `size` bytes (remove pre-existing first).
+pub fn create_raw_disk(path: &Path, size: u64) -> Result<()> {
+    if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("cannot remove {}", path.display()))?;
+    }
+    let f = std::fs::File::create(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    f.set_len(size).with_context(|| format!("cannot set len on {}", path.display()))?;
+    Ok(())
+}
+
+/// Write seed.json with mode 0600.
+pub fn write_seed(job_dir: &Path, seed: &Seed) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = job_dir.join("seed.json");
+    let json = serde_json::to_string(seed)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    f.write_all(json.as_bytes())?;
+    f.flush()?;
+    Ok(())
+}
+
+/// Read credential file `$credentials_dir/<name>`, trimmed of all whitespace
+/// (token files may carry a trailing newline). Errors if missing/empty.
+pub fn read_credential_trimmed(credentials_dir: &Path, name: &str) -> Result<String> {
+    let path = credentials_dir.join(name);
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("credential file {} is not readable", path.display()))?;
+    let trimmed: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if trimmed.is_empty() {
+        bail!("credential in {} is empty after whitespace trimming", path.display());
+    }
+    Ok(trimmed)
+}
+
+/// Read credential file raw, byte-for-byte (no trimming).
+pub fn read_credential_raw(credentials_dir: &Path, name: &str) -> Result<String> {
+    let path = credentials_dir.join(name);
+    std::fs::read_to_string(&path)
+        .with_context(|| format!("credential file {} is not readable", path.display()))
+}
+
+/// Register an ephemeral ORG-scoped runner:
+/// POST {forgejo_url}/api/v1/orgs/{org}/actions/runners
+/// body {"name", "description": "fegies-ci per-job VM (ephemeral)", "ephemeral": true}
+/// Accepts any 2xx and parses {id, uuid, token}.
+pub async fn register_runner(
+    http: &reqwest::Client,
+    cfg: &JobConfig,
+    org_token: &str,
+) -> Result<RegisterResponse> {
+    let url = format!(
+        "{}/api/v1/orgs/{}/actions/runners",
+        cfg.forgejo_url.trim_end_matches('/'),
+        cfg.org
+    );
+    let body = serde_json::json!({
+        "name": cfg.runner_name(),
+        "description": "fegies-ci per-job VM (ephemeral)",
+        "ephemeral": true,
+    });
+    let resp = http
+        .post(&url)
+        .header("Authorization", format!("token {org_token}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(serde_json::to_string(&body)?)
+        .send()
+        .await
+        .map_err(|e| anyhow!("runner registration failed: could not reach {}: {e}", cfg.forgejo_url))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("runner registration failed (HTTP {}): {}", status.as_u16(), if text.is_empty() { "(empty body)".to_string() } else { text });
+    }
+    let body_display = if text.is_empty() { "(empty body)".to_string() } else { text.clone() };
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| anyhow!("runner registration failed (HTTP {}): response not JSON: {}", status.as_u16(), body_display))?;
+    let uuid = v.get("uuid").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("runner registration failed (HTTP {}): response .uuid missing or empty: {}", status.as_u16(), body_display))?
+        .to_string();
+    let token = v.get("token").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("runner registration failed (HTTP {}): response .token missing or empty: {}", status.as_u16(), body_display))?
+        .to_string();
+    let id = v.get("id").filter(|x| x.is_number())
+        .ok_or_else(|| anyhow!("runner registration failed (HTTP {}): response .id missing or not a number: {}", status.as_u16(), body_display))?
+        .clone();
+    Ok(RegisterResponse { id, uuid, token })
+}
+
+/// Mint an attic token via the adm binary. Returns the trimmed token.
+/// Runs `make-token --sub <sub> --validity <validity> --pull <cache> --push <cache>`.
+/// First runs with `--dump-claims` to stderr (non-fatal), never logging the token.
+pub async fn mint_attic_token(
+    adm: &str,
+    sub: &str,
+    validity: &str,
+    cache: &str,
+) -> Result<String> {
+    let flags = ["make-token", "--sub", sub, "--validity", validity, "--pull", cache, "--push", cache];
+    let dump = tokio::process::Command::new(adm)
+        .args(flags)
+        .arg("--dump-claims")
+        .stderr(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .await;
+    match dump {
+        Ok(st) if st.success() => {}
+        Ok(_) => eprintln!(
+            "fegies-ci: run: warning: atticd-atticadm --dump-claims failed (claims not logged; continuing)"
+        ),
+        Err(e) => bail!("attic token minter '{adm}' is not executable or on PATH: {e}"),
+    }
+    let out = tokio::process::Command::new(adm)
+        .args(flags)
+        .output()
+        .await
+        .map_err(|e| anyhow!("attic token minter '{adm}' is not executable or on PATH: {e}"))?;
+    if !out.status.success() {
+        bail!("attic token minting failed: '{adm} make-token' exited {}", out.status);
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() {
+        bail!("attic token minting failed: empty token");
+    }
+    Ok(token)
+}

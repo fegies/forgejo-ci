@@ -13,8 +13,13 @@ from __future__ import annotations
 #   * MockServerTest: unittest mixin giving a class-scoped server
 #     (setUpClass spawns, class cleanup stops) with a per-test state reset
 #     through POST /_inspect/reset.
-#   * script_env / run_lib_script / scratch helpers for the shell-script
-#     contract tests (os.environ["PATH"] is passed through, as imposed).
+#   * MockForgejoServer.jobs()/enqueue_jobs()/repos()/set_repos() for the
+#     dispatcher-facing mock endpoints (/_inspect/jobs, /_inspect/repos).
+#   * script_env / run_lib_script / scratch helpers for the remaining
+#     shell-script contract tests in tests/test_scripts.py (guest push hook,
+#     nested-KVM check; os.environ["PATH"] is passed through, as imposed).
+#     The host-side register/boot/prune scripts are gone — fegies-ci-run /
+#     fegies-ci-dispatch (lib/fegies-ci-dispatch, Rust) replace them.
 #
 # Sandbox-safe: the child only depends on sys.executable, the mock's file
 # path, and stdlib defaults (tempfile honors any TMPDIR the build sets).
@@ -167,6 +172,30 @@ class MockForgejoServer:
         assert status == 200 and json.loads(body) == {"ok": True}, \
             f"/_inspect/reset rc={status}: {body!r}"
 
+    def jobs(self) -> list[dict]:
+        """Seeded queued-job rows (/_inspect/jobs snapshot)."""
+        status, _, body = self.request("GET", "/_inspect/jobs")
+        assert status == 200, f"/_inspect/jobs rc={status}: {body!r}"
+        return json.loads(body)
+
+    def enqueue_jobs(self, payload) -> list[dict]:
+        """Seed queued jobs (POST /_inspect/jobs); payload: job/list/{jobs}."""
+        status, _, body = self.send_json("POST", "/_inspect/jobs", payload)
+        assert status == 200, f"POST /_inspect/jobs rc={status}: {body!r}"
+        return json.loads(body)
+
+    def repos(self) -> list[dict]:
+        """Org repo-map rows (/_inspect/repos snapshot)."""
+        status, _, body = self.request("GET", "/_inspect/repos")
+        assert status == 200, f"/_inspect/repos rc={status}: {body!r}"
+        return json.loads(body)
+
+    def set_repos(self, payload) -> list[dict]:
+        """Replace the org repo map (POST /_inspect/repos)."""
+        status, _, body = self.send_json("POST", "/_inspect/repos", payload)
+        assert status == 200, f"POST /_inspect/repos rc={status}: {body!r}"
+        return json.loads(body)
+
 
 class MockServerTest(unittest.TestCase):
     """Class-scoped mock subprocess + per-request-log/state reset per test."""
@@ -218,7 +247,7 @@ def run_lib_script(name: str, env: dict[str, str],
                    cwd: str | None = None) -> subprocess.CompletedProcess:
     path = lib_script(name)
     if not os.path.exists(path):
-        raise unittest.SkipTest(f"lib/fegies-ci-{name} not in tree yet")
+        raise unittest.SkipTest(f"lib/{name} not in tree yet")
     return subprocess.run(
         ["bash", path], env=env, cwd=cwd,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
