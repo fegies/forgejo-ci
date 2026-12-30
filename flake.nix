@@ -54,7 +54,7 @@
       testHost = lib.nixosSystem {
         inherit system;
         modules = [
-          ./modules
+          self.nixosModules.default
           {
             fegies.ci.cacheServer = {
               enable = true;
@@ -75,7 +75,8 @@
             fegies.ci.pool = {
               enable = true;
               dispatchPackage = self.packages.${system}.fegies-ci-dispatch;
-              image = self.packages.${system}.ci-vm;
+              # `image` deliberately NOT set: the default is the flake's
+              # ci-vm package (exercised by checks.pool-default-image).
               forgejo.runnerTokenFile = pkgs.writeText "dummy-token" "dummy";
               dispatchTokenFile = pkgs.writeText "dummy-dispatch-token" "dummy-dispatch";
               cacheSecretFile = pkgs.writeText "dummy-cache-secret" "dummy";
@@ -96,7 +97,14 @@
       };
     in
     {
-      nixosModules.default = ./modules;
+      # `nixosModules.default` is an attrset module: it imports ./modules and
+      # sets `_module.args.fegiesCi = self` (the flake's own outputs), so
+      # `fegies.ci.pool.image` defaults to this flake's `ci-vm` package
+      # (`self.packages.<system>.ci-vm`) without the consumer writing it.
+      nixosModules.default = {
+        imports = [ ./modules ];
+        _module.args.fegiesCi = self;
+      };
 
       lib.mkRunnerImage = mkRunnerImage;
 
@@ -166,6 +174,241 @@
           test "$unitCount" -gt 40
           touch $out
         '';
+
+        # ── fegies.ci.pool.image default (flake-shipped ci-vm) ──────────────
+        #
+        # With the module imported through the flake entry point
+        # (`fegies-ci.nixosModules.default`) and NO explicit
+        # `fegies.ci.pool.image`, the option must default to this flake's
+        # `packages.<system>.ci-vm` linkFarm (exact same store path), and a
+        # minimal pool config (no image) must evaluate with no failed
+        # assertions. A direct `./modules` import (no flake wrapper) keeps
+        # the old requirement: the option has no value unless set — the
+        # fallback error is lazy, so merely NOT reading pool.image stays fine.
+        pool-default-image =
+          let
+            flakeHost = lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.default
+                {
+                  fegies.ci.pool = {
+                    enable = true;
+                    # `image` deliberately omitted: the flake default.
+                    forgejo.runnerTokenFile = "/dev/null";
+                    dispatchTokenFile = "/dev/null";
+                    cacheSecretFile = "/dev/null";
+                    repos = [
+                      {
+                        name = "projectMercury";
+                        slots = 1;
+                      }
+                    ];
+                  };
+                }
+              ];
+            };
+            plainHost = lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules
+                {
+                  fegies.ci.runnerVm.enable = true;
+                }
+              ];
+            };
+            boolStr = b: if b then "true" else "false";
+          in
+          pkgs.runCommand "fegies-ci-pool-default-image-check" {
+            image = flakeHost.config.fegies.ci.pool.image;
+            expected = self.packages.${system}.ci-vm;
+            testHostImage = testHost.config.fegies.ci.pool.image;
+            # fegies-ci's own assertions only (a minimal host has no
+            # fileSystems/bootloader → NixOS-level "must be bootable"
+            # assertions that are irrelevant here).
+            failedAssertions = lib.concatStringsSep " | " (
+              map (a: a.message or "?") (
+                lib.filter (
+                  a: !a.assertion && lib.hasPrefix "fegies.ci." (a.message or "?")
+                ) flakeHost.config.assertions
+              )
+            );
+            plainEvalsWithoutImage = boolStr (plainHost.config.fegies.ci.pool.enable == false);
+          } ''
+            set -euo pipefail
+            [ "$image" = "$expected" ] \
+              || { echo "FAIL: fegies.ci.pool.image default '$image' != packages.ci-vm '$expected'" >&2; exit 1; }
+            [ "$testHostImage" = "$expected" ] \
+              || { echo "FAIL: testHost pool.image '$testHostImage' != packages.ci-vm '$expected'" >&2; exit 1; }
+            [ -z "$failedAssertions" ] \
+              || { echo "FAIL: minimal flake-module host failed assertions: $failedAssertions" >&2; exit 1; }
+            [ "$plainEvalsWithoutImage" = "true" ] \
+              || { echo "FAIL: plain ./modules import without image must stay evaluable (image lazy)" >&2; exit 1; }
+            echo "fegies-ci pool default image: OK (default == flake ci-vm: $image)"
+            touch $out
+          '';
+
+        # ── fegies.ci.secrets: host-generated cache + attic secrets ────────
+        #
+        # A host with cacheServer + atticCache + pool + secrets enabled and
+        # NO explicit secretFile options: the module must default all three
+        # consumer options to the generated paths under
+        # /var/lib/fegies-ci-secrets, install the fegies-ci-secrets-gen
+        # oneshot (root, generate-missing-only script with the openssl
+        # commands, before the consumers), and order/want every consumer
+        # after it. Also proves the secrets-gen unit is absent with secrets
+        # disabled (testHost).
+        secrets-wiring =
+          let
+            secretsHost = lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.default
+                {
+                  fegies.ci.secrets.enable = true;
+                  fegies.ci.cacheServer.enable = true;
+                  fegies.ci.atticCache.enable = true;
+                  fegies.ci.pool = {
+                    enable = true;
+                    # image: the flake default (packages.${system}.ci-vm)
+                    forgejo.runnerTokenFile = pkgs.writeText "secrets-check-token" "dummy";
+                    dispatchTokenFile = pkgs.writeText "secrets-check-dispatch-token" "dummy";
+                    repos = [ { name = "projectMercury"; slots = 1; } ];
+                  };
+                }
+              ];
+            };
+            sc = secretsHost.config;
+            gen = sc.systemd.services.fegies-ci-secrets-gen;
+            genExec = toString gen.serviceConfig.ExecStart;
+            genScript = builtins.readFile genExec;
+            genOnTestHost = testHost.config.systemd.units ? "fegies-ci-secrets-gen.service";
+            attrList = l: lib.concatStringsSep " " (map toString l);
+            boolStr = b: if b then "true" else "false";
+            consumerAfter = map (u: {
+              name = u;
+              after = attrList (sc.systemd.services.${u}.after or [ ]);
+              wants = attrList (sc.systemd.services.${u}.wants or [ ]);
+            }) [ "fegies-ci-cache-server" "fegies-ci-pool-dispatch" "fegies-ci-pool@" "fegies-ci-attic-bootstrap" "atticd" ];
+            # A user-set secretFile that differs from the generated path must
+            # trip the module's assertions (secrets.enable says "the generated
+            # paths ARE the consumer paths").
+            mismatchHost = lib.nixosSystem {
+              inherit system;
+              modules = [
+                ./modules
+                {
+                  fegies.ci.secrets.enable = true;
+                  fegies.ci.cacheServer = {
+                    enable = true;
+                    secretFile = pkgs.writeText "mismatch-cache-secret" "x";
+                  };
+                }
+              ];
+            };
+            mismatchAssertionFailed = boolStr (lib.any (a: !a.assertion && lib.hasInfix "fegies.ci.secrets" (a.message or ""))
+              (mismatchHost.config.assertions or [ ]));
+          in
+          pkgs.runCommand "fegies-ci-secrets-wiring-check" {
+            nativeBuildInputs = with pkgs; [ gnugrep coreutils jq ];
+            inherit genScript;
+            cacheSecret = toString sc.fegies.ci.cacheServer.secretFile;
+            poolCacheSecret = toString sc.fegies.ci.pool.cacheSecretFile;
+            atticSecret = toString sc.fegies.ci.atticCache.secretFile;
+            cacheLedger = attrList (sc.systemd.services.fegies-ci-cache-server.serviceConfig.LoadCredential or [ ]);
+            poolLedger = attrList (sc.systemd.services."fegies-ci-pool@".serviceConfig.LoadCredential or [ ]);
+            atticEnvFile = toString sc.services.atticd.environmentFile;
+            genType = toString gen.serviceConfig.Type;
+            genRemain = toString gen.serviceConfig.RemainAfterExit;
+            genUser = toString gen.serviceConfig.User;
+            genWantedBy = attrList gen.wantedBy;
+            genBefore = attrList gen.before;
+            genPath = attrList (map toString (gen.path or [ ]));
+            hasGenOnTestHost = boolStr genOnTestHost;
+            consumers = builtins.toJSON consumerAfter;
+            mismatchAssertionFailedStr = mismatchAssertionFailed;
+            allSecretsAssertions =
+              boolStr (sc.fegies.ci.secrets.enable
+                && sc.fegies.ci.cacheServer.secretFile == sc.fegies.ci.secrets.cacheSecretFile
+                && sc.fegies.ci.pool.cacheSecretFile == sc.fegies.ci.secrets.cacheSecretFile
+                && sc.fegies.ci.atticCache.secretFile == sc.fegies.ci.secrets.atticSecretFile);
+          } ''
+            set -euo pipefail
+
+            # consumer options default to the generated paths (mkDefault wins
+            # only when nothing explicit is set)
+            [ "$cacheSecret" = "/var/lib/fegies-ci-secrets/cache-secret" ] \
+              || { echo "FAIL: cacheServer.secretFile='$cacheSecret'" >&2; exit 1; }
+            [ "$poolCacheSecret" = "/var/lib/fegies-ci-secrets/cache-secret" ] \
+              || { echo "FAIL: pool.cacheSecretFile='$poolCacheSecret'" >&2; exit 1; }
+            [ "$atticSecret" = "/var/lib/fegies-ci-secrets/atticd-env" ] \
+              || { echo "FAIL: atticCache.secretFile='$atticSecret'" >&2; exit 1; }
+            [ "$allSecretsAssertions" = "true" ] \
+              || { echo "FAIL: fegies.ci.secrets assertions failed in the all-default config" >&2; exit 1; }
+
+            # gen unit shape: root oneshot, wantedBy multi-user, before consumers
+            [ "$genType" = "oneshot" ] || { echo "FAIL: gen Type=$genType" >&2; exit 1; }
+            [ "$genRemain" = "1" ] || { echo "FAIL: gen RemainAfterExit=$genRemain" >&2; exit 1; }
+            [ "$genUser" = "root" ] || { echo "FAIL: gen User=$genUser" >&2; exit 1; }
+            case "$genWantedBy" in *"multi-user.target"*) ;; *) echo "FAIL: gen wantedBy=$genWantedBy" >&2; exit 1;; esac
+            for u in fegies-ci-cache-server.service fegies-ci-pool-dispatch.service atticd.service fegies-ci-attic-bootstrap.service 'fegies-ci-pool@.service'; do
+              case "$genBefore" in
+                *"$u"*) ;;
+                *) echo "FAIL: gen before misses $u ($genBefore)" >&2; exit 1;;
+              esac
+            done
+            case "$genPath" in
+              *openssl*) ;;
+              *) echo "FAIL: gen path lacks openssl ($genPath)" >&2; exit 1;;
+            esac
+
+            # script content: commands + atomic/perms + generate-missing-only
+            printf '%s\n' "$genScript" > gen.sh
+            grep -qF 'openssl rand -hex 32' gen.sh
+            grep -qF 'openssl genrsa -traditional 4096' gen.sh
+            grep -qF 'base64 -w0' gen.sh
+            grep -qF 'ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64' gen.sh
+            grep -qF '/var/lib/fegies-ci-secrets/cache-secret' gen.sh
+            grep -qF '/var/lib/fegies-ci-secrets/atticd-env' gen.sh
+            grep -qF 'chmod 0400' gen.sh
+            grep -qF 'chmod 0440' gen.sh
+            grep -qF 'chgrp fegies-ci-pool' gen.sh
+            grep -qF 'if [ -e "$cache_secret" ]' gen.sh
+            grep -qF 'if [ -e "$attic_env" ]' gen.sh
+            grep -qF 'mv -f "$tmp"' gen.sh
+
+            # consumers read the generated paths
+            case "$cacheLedger" in
+              *"cache-secret:/var/lib/fegies-ci-secrets/cache-secret"*) ;;
+              *) echo "FAIL: cache-server LoadCredential=$cacheLedger" >&2; exit 1;;
+            esac
+            case "$poolLedger" in
+              *"cache-secret:/var/lib/fegies-ci-secrets/cache-secret"*) ;;
+              *) echo "FAIL: pool LoadCredential=$poolLedger" >&2; exit 1;;
+            esac
+            [ "$atticEnvFile" = "/var/lib/fegies-ci-secrets/atticd-env" ] \
+              || { echo "FAIL: atticd environmentFile=$atticEnvFile" >&2; exit 1; }
+
+            # every consumer wants + orders after the generator
+            printf '%s\n' "$consumers" > consumers.json
+            for u in fegies-ci-cache-server fegies-ci-pool-dispatch 'fegies-ci-pool@' fegies-ci-attic-bootstrap atticd; do
+              grep -qF "\"name\":\"$u\"" consumers.json \
+                || { echo "FAIL: consumer $u missing from services" >&2; exit 1; }
+              jq -e --arg u "$u" '.[] | select(.name == $u) | (.after | contains("fegies-ci-secrets-gen.service")) and (.wants | contains("fegies-ci-secrets-gen.service"))' consumers.json >/dev/null \
+                || { echo "FAIL: consumer $u lacks wants/after fegies-ci-secrets-gen.service" >&2; exit 1; }
+            done
+
+            # secrets disabled (testHost) ⇒ generator unit absent
+            [ "$hasGenOnTestHost" = "false" ] \
+              || { echo "FAIL: fegies-ci-secrets-gen.service present despite secrets disabled" >&2; exit 1; }
+
+            # secrets.enable + explicit mismatching secretFile ⇒ assertion fails
+            [ "$mismatchAssertionFailedStr" = "true" ] \
+              || { echo "FAIL: mismatching cacheServer.secretFile did not trip a fegies.ci.secrets assertion" >&2; exit 1; }
+
+            echo "fegies-ci secrets wiring: OK"
+            touch $out
+          '';
 
         # ── direct-kernel boot wiring (on-demand launcher) ──────────────────
         #
@@ -644,11 +887,10 @@
             offProbe = lib.nixosSystem {
               inherit system;
               modules = [
-                ./modules
+                self.nixosModules.default
                 {
                   fegies.ci.pool = {
                     enable = true;
-                    image = self.packages.${system}.ci-vm;
                     forgejo.runnerTokenFile = pkgs.writeText "off-probe-token" "dummy";
                     dispatchTokenFile = pkgs.writeText "off-probe-dispatch-token" "dummy";
                     cacheSecretFile = pkgs.writeText "off-probe-secret" "dummy";

@@ -354,9 +354,23 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
   job.json parsing (incl. `mkfs` default/`null`), registration, seed, raw
   disks, host-side mkfs (fake executable args/order + real mkfs.ext4 when
   available), qemu argv (explicit static slirp nic).
-- `nix flake check` **green** with **10 checks** (names unchanged):
+- `nix flake check` **green** with **12 checks**:
   - `host-config-wiring` — the all-on host module evaluates to its full
     systemd wiring;
+  - `pool-default-image` — with the module imported through
+    `nixosModules.default` and no explicit `fegies.ci.pool.image`, the option
+    defaults to the flake's `packages.<system>.ci-vm` linkFarm (same store
+    path) and a minimal pool config evaluates with no failed assertions;
+  - `secrets-wiring` — `fegies.ci.secrets.enable` with no explicit secret
+    paths: consumer options default to `/var/lib/fegies-ci-secrets/{cache-secret,atticd-env}`,
+    `fegies-ci-secrets-gen.service` exists (root oneshot, wantedBy multi-user,
+    before the consumers, PATH includes openssl; script carries
+    `openssl rand -hex 32` + `genrsa -traditional 4096 | base64 -w0`,
+    generate-missing-only with atomic `mv`, 0400/0440/chgrp fegies-ci-pool),
+    cache-server/atticd/bootstrap/dispatcher/slot template read the generated
+    paths and `wants`+`after` the generator, secrets disabled (all-on
+    testHost) leaves the unit absent, and a mismatching explicit secretFile
+    trips the module assertion;
   - `pool-autostart-wiring` — NO per-instance want-links; template
     `fegies-ci-pool@` (`ExecStart = fegies-ci-run %i`, no `Restart`,
     `RuntimeMaxSec = 2h30m`, `MemoryMax = memory + 512M`, `Slice =
@@ -464,7 +478,9 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
   empirically). Guests still reach it via slirp (`10.0.2.2` → host loopback).
 - The standalone cache server accepts **any non-empty** shared secret;
   `openssl rand -hex 32` (see `fegies.ci.cacheServer.secretFile`) is a fine
-  value.
+  value. Both it and the atticd env file can be generated on the host at
+  first boot with `fegies.ci.secrets.enable = true` (generate-missing only,
+  never overwrites; rotation stays manual — PRODUCTION §1/§5).
 - The runner *list* API shape as recorded in §2 (bare array +
   `X-Total-Count`, no registration timestamps) matches the live v15.0.12
   swagger — the dispatcher's orphan sweep works without a ledger.

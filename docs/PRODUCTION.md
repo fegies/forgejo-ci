@@ -11,8 +11,31 @@ still-to-verify).
 | --- | --- | --- | --- |
 | Org API token | org-scoped ephemeral runner registration `POST /orgs/{org}/actions/runners` (slot template `runner-token`) and orphan-runner `DELETE` (dispatcher) | Forgejo PAT for org `fegies` (org admin/Actions admin; exact scope still to pin live — PLAN §7) | `fegies.ci.pool.forgejo.runnerTokenFile` |
 | Read-only org dispatch token | dispatcher polls `GET /orgs/{org}/actions/runners/jobs` + reads `GET /orgs/{org}/repos` | Forgejo **read-only** org PAT for `fegies` (`read:organization`/`read:repository` — pin exact scope live) | `fegies.ci.pool.dispatchTokenFile` (`fegies-ci-dispatch-token`) |
-| Cache HMAC secret | shared between the host cache server and every in-VM cache proxy; **must match byte-for-byte** | `openssl rand -hex 32`, stored in one host-side file | *both* `fegies.ci.cacheServer.secretFile` **and** `fegies.ci.pool.cacheSecretFile` |
-| atticd RS256 secret | signs/verifies the per-job attic push tokens (minted fresh per launch) | `openssl genrsa -traditional 4096 \| base64 -w0` into an env file: `ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=…` | `fegies.ci.atticCache.secretFile` |
+| Cache HMAC secret | shared between the host cache server and every in-VM cache proxy; **must match byte-for-byte** | `openssl rand -hex 32` into one host-side file, **or** leave it to `fegies.ci.secrets.enable = true` (generated at first boot, `/var/lib/fegies-ci-secrets/cache-secret`, 0400 root) | *both* `fegies.ci.cacheServer.secretFile` **and** `fegies.ci.pool.cacheSecretFile` (both default to `fegies.ci.secrets.cacheSecretFile` when secrets are on) |
+| atticd RS256 secret | signs/verifies the per-job attic push tokens (minted fresh per launch) | `openssl genrsa -traditional 4096 \| base64 -w0` into an env file `ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=…`, **or** leave it to `fegies.ci.secrets.enable = true` (generated at first boot, `/var/lib/fegies-ci-secrets/atticd-env`, 0440 root:fegies-ci-pool) | `fegies.ci.atticCache.secretFile` (defaults to `fegies.ci.secrets.atticSecretFile` when secrets are on) |
+
+**Or let the host generate the two cryptographic secrets.** Setting
+`fegies.ci.secrets.enable = true` makes the host generate any missing file at
+first boot (`fegies-ci-secrets-gen.service`, a root oneshot ordered before
+cache-server, atticd, the attic bootstrap, the dispatcher and the pool slot
+template; they `wants`/`after` it, so a failed generation blocks them):
+
+- `/var/lib/fegies-ci-secrets/cache-secret` — `openssl rand -hex 32`, 0400
+  root:root;
+- `/var/lib/fegies-ci-secrets/atticd-env` —
+  `ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=<openssl genrsa -traditional 4096 | base64 -w0>`,
+  0440 root:fegies-ci-pool (so the `fegies-ci-pool` slot units' `atticd-atticadm`
+  wrapper can read it; systemd loads it as root via EnvironmentFile).
+
+Both files are **generate-missing only**: an existing non-empty file is left
+untouched (never overwritten), an existing *empty* file fails the unit loud,
+and re-runs are idempotent. `fegies.ci.secrets.cacheSecretFile` /
+`atticSecretFile` relocate them (`stateDir` changes both defaults), and the
+consumer options default to the generated paths; if you explicitly point a
+consumer at a different file while `secrets.enable` is on, evaluation fails
+with a clear assertion. **Rotation stays manual**: delete the file, then
+`systemctl restart fegies-ci-secrets-gen` (regenerates only the missing file)
+and restart the consumers (§5).
 
 Per-repo PATs are **not needed** (registration is org-scoped; repo scoping comes
 from the job row's `repo_id` + the repo-scoped attic token).
@@ -96,7 +119,18 @@ journalctl -u fegies-ci-pool-dispatch -n 200 --no-pager
 
 # attic caches re-created / public keys re-recorded (idempotent oneshot):
 systemctl restart fegies-ci-attic-bootstrap
+
+# first-boot secret generation (generate-missing; idempotent on restart):
+systemctl status fegies-ci-secrets-gen
+journalctl -u fegies-ci-secrets-gen -b
 ```
+
+- **Host-generated secrets** (`fegies.ci.secrets.enable = true`): one root
+  oneshot `fegies-ci-secrets-gen.service` creates
+  `/var/lib/fegies-ci-secrets/{cache-secret,atticd-env}` if missing, ordered
+  before cache-server, atticd, the attic bootstrap, the dispatcher and the
+  pool slot template (which `wants`/`after` it). Existing files are never
+  overwritten; the unit logs only what it did (never secret values).
 
 - **Dispatcher**: `fegies-ci-pool-dispatch.service` (User=fegies-ci-pool,
   `MemoryMax=64M`, `Restart=always`); polls the org jobs list and starts/stops
@@ -151,12 +185,18 @@ systemctl restart fegies-ci-attic-bootstrap
   | base64 -w0` → update the env file → `systemctl restart atticd` → new
   launches mint against the new key immediately; in-flight jobs keep their
   old token until their `RuntimeMaxSec` (stop them manually if needed).
+  With `fegies.ci.secrets.enable`: delete `/var/lib/fegies-ci-secrets/atticd-env`
+  → `systemctl restart fegies-ci-secrets-gen` → `systemctl restart atticd`.
 - **Cache HMAC secret** (quarterly, and after any suspected job compromise):
   `openssl rand -hex 32` → update the secret file →
   `systemctl restart fegies-ci-cache-server` → new launches get the new
   secret; stop in-flight job units to recycle (`systemctl stop
   'fegies-ci-pool@*'`). Pick a quiet window: in-flight VMs still sign with
   the old secret, so their cache restore/save fails until recycled.
+  With `fegies.ci.secrets.enable`: `rm /var/lib/fegies-ci-secrets/cache-secret`
+  → `systemctl restart fegies-ci-secrets-gen` → `systemctl restart
+  fegies-ci-cache-server` → stop in-flight job units as above (slot units read
+  the credential at launch, so new instances get the new secret).
 - **Nix mirror: no secrets** — nothing to rotate.
 
 ## 6. Residual risk (accepted, host-owned)
@@ -177,7 +217,9 @@ guard), so a malicious fork-PR can poison **only its own repo's** cache for
 cache HMAC secret remains the one cross-repo capability (forged Actions-cache
 requests for any repo until rotated). The long-lived secrets are only the
 two org tokens (registration + read-only dispatch) and atticd's RS256 secret
-file (§5). Full analysis:
+file (§5). The cache HMAC secret and the atticd RS256 file can be
+host-generated on first boot (`fegies.ci.secrets.enable`, §1) — generation
+does not change the residual, only who ran openssl and when. Full analysis:
 [`PLAN.md §4`](PLAN.md).
 
 ## 7. Live gates before production

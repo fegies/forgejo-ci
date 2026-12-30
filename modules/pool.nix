@@ -75,6 +75,30 @@ let
   # job.json, seed.json, upper.raw, tmp.raw, repo.raw, ga.sock, monitor.sock.
   statedir = "/var/lib/fegies-ci-pool";
 
+  # The flake's `ci-vm` package (default for `pool.image`), threaded in by
+  # flake.nix's `nixosModules.default` as `_module.args.fegiesCi = self` when
+  # the module is used through `fegies-ci.nixosModules.default`. `?` keeps the probe lazy:
+  # without the flake wrapper there is no flake system, so the default is a
+  # lazy error (harmless unless pool.image is actually consumed).
+  flakeCiVm =
+    let
+      fegiesCi = config._module.args.fegiesCi or { };
+      fegiesCiPkgs = fegiesCi.packages or { };
+      pkgSystem = pkgs.stdenv.hostPlatform.system;
+    in
+    if fegiesCiPkgs ? ${pkgSystem} && fegiesCiPkgs.${pkgSystem} ? ci-vm then
+      fegiesCiPkgs.${pkgSystem}.ci-vm
+    else
+      throw ''
+        fegies.ci.pool.image has no default here: the fegies-ci flake wrapper
+        (`fegies-ci.nixosModules.default`, which provides the flake's `ci-vm`
+        package) was not used, or the host system is not one the flake ships
+        packages for (${
+          if fegiesCiPkgs == { } then "no packages" else "only ${lib.concatStringsSep ", " (builtins.attrNames fegiesCiPkgs)}"
+        }; host: ${pkgSystem}). Either set `fegies.ci.pool.image` explicitly or
+        import the module through `fegies-ci.nixosModules.default`.
+      '';
+
   # Named credential files for the slot template: the launcher reads
   # `$CREDENTIALS_DIRECTORY/runner-token` and `.../cache-secret`
   # (JobConfig.credentials names, DEFAULT_*_CRED in lib/fegies-ci-dispatch).
@@ -203,12 +227,16 @@ in
 
     image = mkOption {
       type = types.package;
+      default = flakeCiVm;
+      defaultText = lib.literalExpression "fegies-ci.packages.<system>.ci-vm (the flake's ci-vm linkFarm)";
       description = ''
-        Runner VM image, e.g. `fegies-ci.lib.mkRunnerImage { }` (a
-        linkFarm-style derivation of the direct-kernel boot artifacts: see
-        lib/mk-runner-image.nix). The dispatcher's `jobTemplate.image`
-        points at its `system.squashfs` / `kernel` / `initrd` /
-        `kernel-params` entries.
+        Runner VM image (a linkFarm-style derivation of the direct-kernel
+        boot artifacts: see lib/mk-runner-image.nix). Defaults to the
+        `ci-vm` package shipped by the fegies-ci flake when the module is
+        imported through `fegies-ci.nixosModules.default`; override it to
+        build a variant via `fegies-ci.lib.mkRunnerImage { … }`. The
+        dispatcher's `jobTemplate.image` points at its `system.squashfs` /
+        `kernel` / `initrd` / `kernel-params` entries.
       '';
     };
 
@@ -399,10 +427,21 @@ in
       {
         assertion =
           let
-            unit = s: if lib.hasSuffix "h" s then 3600 * lib.toInt (lib.removeSuffix "h" s)
-                      else if lib.hasSuffix "m" s then 60 * lib.toInt (lib.removeSuffix "m" s)
-                      else if lib.hasSuffix "s" s then lib.toInt (lib.removeSuffix "s" s)
-                      else lib.toInt s;
+            # `2h30m` style compound durations: sum the h/m/s terms.
+            unit = s:
+              let
+                m = builtins.match "([0-9]+)h([0-9]+)m([0-9]+)s" s;
+                hm = builtins.match "([0-9]+)h([0-9]+)m" s;
+                h = builtins.match "([0-9]+)h" s;
+                min = builtins.match "([0-9]+)m" s;
+                sec = builtins.match "([0-9]+)s" s;
+              in
+              if m != null then 3600 * lib.toInt (builtins.elemAt m 0) + 60 * lib.toInt (builtins.elemAt m 1) + lib.toInt (builtins.elemAt m 2)
+              else if hm != null then 3600 * lib.toInt (builtins.elemAt hm 0) + 60 * lib.toInt (builtins.elemAt hm 1)
+              else if h != null then 3600 * lib.toInt (builtins.elemAt h 0)
+              else if min != null then 60 * lib.toInt (builtins.elemAt min 0)
+              else if sec != null then lib.toInt (builtins.elemAt sec 0)
+              else lib.toInt s;
           in
           !atticEnabled || unit "9h" > unit cfg.runtimeMaxSec;
         message = "fegies.ci.pool.runtimeMaxSec (${cfg.runtimeMaxSec}) must be below the 9h attic token validity";
