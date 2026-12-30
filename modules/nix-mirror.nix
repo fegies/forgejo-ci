@@ -54,6 +54,15 @@
 #    nix-side config and is out of scope.
 #  - TLS verification uses the nixpkgs CA bundle; pinning a custom CA for a
 #    self-hosted origin would need an extra option.
+#  - Abuse hardening: plain HTTP is only accepted for a loopback upstream
+#    (asserted below; tests use `http://127.0.0.1:<port>`), the catch-all
+#    `location /` is GET/HEAD-only (`limit_except`), and 4xx/5xx responses
+#    are journal-logged while 2xx/3xx cache traffic stays silent. No
+#    per-IP `limit_req`: every guest reaches the mirror from the same
+#    slirp NAT address (10.0.2.2 → host loopback), so a per-IP bucket is a
+#    single shared fleet bucket; legit `nix` fetches narinfo for hundreds
+#    of deps in parallel and a tight bucket risks breaking heavy builds.
+#    If a runaway loop ever shows up, throttle the guest's nix, not here.
 {
   config,
   lib,
@@ -103,6 +112,25 @@ let
   upstreamHost = upstreamHostOf cfg.upstream;
   registryUpstreamHost = upstreamHostOf cfg.flakeRegistryUpstream;
 
+  # Plain `http://` is only tolerated for a loopback origin: only
+  # 127.0.0.1, localhost or [::1] (with or without a port) are accepted
+  # (the offline flake checks and tests point at a local stub). Anything
+  # else would ship a guest-reachable mirror's origin traffic in clear text.
+  isLoopbackHttpUpstream =
+    url:
+    let
+      # host[:port] without any path/query (same shape upstreamHostOf
+      # enforces), then compare the host literally — no ERE escapes needed.
+      m = builtins.match "[Hh][Tt][Tt][Pp]://([^/?#]+)/?" url;
+      authority = if m == null then "" else elemAt m 0;
+    in
+    authority == "127.0.0.1"
+    || lib.hasPrefix "127.0.0.1:" authority
+    || authority == "localhost"
+    || lib.hasPrefix "localhost:" authority
+    || authority == "[::1]"
+    || lib.hasPrefix "[::1]:" authority;
+
   caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
   configFile = pkgs.writeText "fegies-ci-nix-mirror.conf" ''
@@ -121,9 +149,20 @@ let
     http {
         server_tokens off;
 
-        # stderr already lands in the journal; per-request access logs to a
-        # full cache mirror would be pure fetch spam.
-        access_log off;
+        # Successful cache traffic is not worth a journal line per request
+        # (a full mirror fill is thousands of 200/304 hits), but 4xx/5xx
+        # responses MUST be observable: a runaway guest loop hammering an
+        # unknown path or a broken upstream shows up as a stream of
+        # non-2xx/3xx lines. The `map` feeds nginx's conditional access log.
+        map $status $fegies_log_error {
+            ~^[23] 0;
+            default 1;
+        }
+        log_format fegies_error '$remote_addr "$request" $status '
+                                 '$body_bytes_sent "$http_user_agent" '
+                                 'cache=$upstream_cache_status '
+                                 'host="$host"';
+        access_log stderr fegies_error if=$fegies_log_error;
 
         proxy_http_version 1.1;
         proxy_set_header Host ${upstreamHost};
@@ -165,8 +204,14 @@ let
             listen 127.0.0.1:${toString cfg.port};
             server_name _;
 
-            # Unknown paths push straight through, uncached.
+            # Unknown paths push straight through, uncached. Read-only:
+            # nested nix fetches are GET/HEAD only, so anything else
+            # (POST/PUT/DELETE…) is denied here instead of being proxied to
+            # the origin (no abuse amplification, no request smuggling).
             location / {
+                limit_except GET HEAD {
+                    deny all;
+                }
                 proxy_pass ${cfg.upstream};
                 proxy_cache off;
             }
@@ -184,6 +229,9 @@ let
 
             # narinfo lookups are the herd path.
             location ~ \.narinfo$ {
+                limit_except GET HEAD {
+                    deny all;
+                }
                 proxy_pass ${cfg.upstream};
                 proxy_cache fegies-nix-cache;
                 # The content hash is embedded in the name ⇒ immutable.
@@ -200,6 +248,9 @@ let
             # path's content hash). The origin's own Cache-Control/Expires
             # passes through and wins when it is present.
             location /nar/ {
+                limit_except GET HEAD {
+                    deny all;
+                }
                 proxy_pass ${cfg.upstream};
                 proxy_cache fegies-nix-cache;
                 proxy_cache_valid 200 365d;
@@ -216,6 +267,9 @@ ${optionalString cfg.mirrorFlakeRegistry ''
             server_name _;
 
             location = /flake-registry.json {
+                limit_except GET HEAD {
+                    deny all;
+                }
                 proxy_pass ${cfg.flakeRegistryUpstream};
                 proxy_set_header Host ${registryUpstreamHost};
                 proxy_ssl_name ${registryUpstreamHost};
@@ -279,8 +333,10 @@ in
       default = "https://cache.nixos.org";
       description = ''
         Upstream origin the mirror pulls from: plain `scheme://host[:port]`
-        (no path). Keep the default for production; the flake checks and
-        tests override it with a loopback stub server.
+        (no path). Must be `https://` for any non-loopback host (an assertion
+        rejects plain `http://` except a loopback stub: `127.0.0.1`,
+        `localhost` or `[::1]`). Keep the default for production; the flake
+        checks and tests override it with a loopback stub server.
       '';
     };
 
@@ -306,9 +362,11 @@ in
       default = "https://channels.nixos.org";
       description = ''
         Upstream origin for the flake-registry vhost: plain
-        `scheme://host[:port]` (no path). Only used when
-        `mirrorFlakeRegistry` is enabled; the offline flake checks override
-        it with a loopback stub (static proxy_pass needs resolvable names).
+        `scheme://host[:port]` (no path). `https://` required for non-loopback
+        hosts, same loopback-only `http://` allowance as `upstream`. Only used
+        when `mirrorFlakeRegistry` is enabled; the offline flake checks
+        override it with a loopback stub (static proxy_pass needs resolvable
+        names).
       '';
     };
 
@@ -365,6 +423,28 @@ in
           message = "fegies.ci.nixMirror.mirrorFlakeRegistry adds a second "
             + "vhost on port+1, so fegies.ci.nixMirror.port must stay below "
             + "the port range limit";
+        }
+        {
+          # Plain http:// to a non-loopback host would put the mirror's
+          # origin traffic on the wire unencrypted. Only the offline
+          # test/flake-check loopback stub may use http://.
+          assertion =
+            lib.hasPrefix "https://" cfg.upstream
+              || isLoopbackHttpUpstream cfg.upstream;
+          message = "fegies.ci.nixMirror.upstream must use https:// "
+            + "(plain http:// is only allowed for a loopback stub: "
+            + "127.0.0.1, localhost or [::1]), got: "
+            + cfg.upstream;
+        }
+        {
+          assertion =
+            !(cfg.mirrorFlakeRegistry
+              && !lib.hasPrefix "https://" cfg.flakeRegistryUpstream
+              && !isLoopbackHttpUpstream cfg.flakeRegistryUpstream);
+          message = "fegies.ci.nixMirror.flakeRegistryUpstream must use "
+            + "https:// (plain http:// is only allowed for a loopback stub: "
+            + "127.0.0.1, localhost or [::1]), got: "
+            + cfg.flakeRegistryUpstream;
         }
       ];
 

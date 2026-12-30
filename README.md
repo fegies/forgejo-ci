@@ -6,8 +6,8 @@ VM per build job**, host-managed, with a controlled, repo-scoped build cache.
 - Design rationale and rollout plan: [`docs/PLAN.md`](docs/PLAN.md)
 - based on **stable nixpkgs** (`nixos-26.11`)
 - status (2026-12-30): on-demand pool (dispatcher + per-job VM instances via
-  the Rust launcher), `nix flake check` green (12 checks), 44 python unit tests
-  green (1 environmental skip) + Rust crate tests (39 + 20), and the e2e
+  the Rust launcher), `nix flake check` green (12 checks), 45 python unit tests
+  (44 green, 1 environmental skip) + Rust crate tests (39 + 20), and the e2e
   harness **green** (`nix run .#e2e`, real KVM direct-kernel boot of the runner
   image against a mock Forgejo incl. a dispatch leg — first poll ~6.6 s after
   kernel start, ~77 s wall; was ~11.9 s before the boot-speed changes; see
@@ -88,8 +88,8 @@ nix flake check        # 12 checks: host-config-wiring, secrets-wiring, pool-def
                        # pool-autostart-wiring, pool-repo-scoping, direct-kernel-wiring,
                        # ci-vm-stage2-kernel-free, ci-vm-nested-kvm-guest, nested-kvm-host-wiring,
                        # atticd-roundtrip, nix-mirror-nginx-t, nix-mirror-runtime
-nix develop -c python3 -m unittest discover -s tests -v  # 45 tests: 44 green, 1 environmental skip
-nix build .#fegies-ci-dispatch && (cd lib/fegies-ci-dispatch && cargo test)  # Rust: 39 dispatcher + 15 launcher tests
+nix develop -c python3 -m unittest discover -s tests -v  # 45 tests: 44 green, 1 environmental skip (atticd round-trip, opt-in)
+nix build .#fegies-ci-dispatch && (cd lib/fegies-ci-dispatch && cargo test)  # Rust: 39 dispatcher + 20 launcher tests
 nix run .#e2e          # e2e harness — real KVM direct-kernel boot + dispatch leg (expects /dev/kvm)
 ```
 
@@ -262,12 +262,20 @@ secret-file options (`cacheServer.secretFile`, `pool.cacheSecretFile`,
 | `package` | package | `pkgs.nginx` | nginx package the mirror runs. |
 | `port` | port | `4129` | Loopback TCP port the mirror listens on; the guest `nix.conf` substitutes from `10.0.2.2:<port>`. |
 | `maxCacheSize` | str | `"100G"` | On-disk size cap for the pull-through cache (`proxy_cache_path max_size=`; plain number with optional `k`/`m`/`g`/`t` suffix, e.g. `"50G"`). |
-| `upstream` | str | `"https://cache.nixos.org"` | Upstream origin (`scheme://host[:port]`, no path). |
+| `upstream` | str | `"https://cache.nixos.org"` | Upstream origin (`scheme://host[:port]`, no path). Must be `https://` for any non-loopback host: an assertion rejects plain `http://` unless the host is a loopback stub (`127.0.0.1`, `localhost`, `[::1]`, with or without a port) — the flake checks/tests use `http://127.0.0.1:<port>`. |
 | `mirrorFlakeRegistry` | bool | `false` | Also serve a cached copy of the global flake registry JSON on a second vhost at `port+1` (guests use `flakeRegistryUrl`). |
-| `flakeRegistryUpstream` | str | `"https://channels.nixos.org"` | Upstream origin (`scheme://host[:port]`) for the flake-registry vhost; only used when `mirrorFlakeRegistry` is enabled. |
+| `flakeRegistryUpstream` | str | `"https://channels.nixos.org"` | Upstream origin (`scheme://host[:port]`) for the flake-registry vhost; only used when `mirrorFlakeRegistry` is enabled. Same `https://`-unless-loopback assertion as `upstream`. |
 | `mirrorUrl` | str (read-only) | derived `http://10.0.2.2:<port>` | Guest-side substituter URL (single source of truth for the guest `nix.conf`). |
 | `flakeRegistryUrl` | str (read-only) | derived `http://10.0.2.2:<port+1>/flake-registry.json` | URL for the guest's `nix.settings.flake-registry`; usable when `mirrorFlakeRegistry` is enabled. |
 | `configFile` | path (read-only, hidden) | generated nginx config | Internal plumbing exposed for `nginx -t` checks/tests. |
+
+Mirror hardening (not options, always on): every proxying `location` is
+GET/HEAD-only via nginx `limit_except` (non-GET/HEAD answers 403, never
+proxied); access logging is conditional so 2xx/3xx cache traffic stays silent
+while **4xx/5xx responses land in the journal** for runaway-loop/broken-
+upstream visibility; no per-IP `limit_req` (all guests share the slirp NAT
+source 10.0.2.15 → 10.0.2.2, so a per-IP bucket would throttle the whole
+fleet and break parallel `nix` fetches).
 
 ### `fegies.ci.nestedKvm` — host nested-KVM guarantee (`modules/nested-kvm.nix`)
 
@@ -302,7 +310,7 @@ guest module.
 | `modules/pool.nix` | host-side: on-demand pool — dispatcher unit `fegies-ci-pool-dispatch`, per-job template `fegies-ci-pool@<repo>.<handle>` (`ExecStart = fegies-ci-run %i`, `RuntimeMaxSec` 2h30m, `MemoryMax = memory + 512M`), `fegies-ci-vms.slice`, polkit rule, options (`repos[].slots`, `dispatchTokenFile`, `pollIntervalSeconds`, `claimTimeoutSeconds`, `diskGraceSeconds`, `minFreeMiB`, `maxConcurrent`, `maxLaunchesPerHandle`, `runtimeMaxSec`, `vmsMemoryMax`) |
 | `lib/fegies-ci-dispatch/` | Rust crate: `fegies-ci-run` per-job launcher (job.json → register org runner → seed + raw sparse disks + host-side `mkfs.ext4` → exec qemu) and `fegies-ci-dispatch` dispatcher loop (org jobs list poll, D-Bus UnitRemoved wake, admission, orphan/disk sweeps) |
 | `modules/cache-server.nix` | host-side: persistent `forgejo-runner cache-server` (loopback bind) |
-| `modules/nix-mirror.nix` | host-side: nginx pull-through mirror of `cache.nixos.org` (loopback :4129, size-capped `proxy_cache`, signed byte-passthrough) |
+| `modules/nix-mirror.nix` | host-side: nginx pull-through mirror of `cache.nixos.org` (loopback :4129, size-capped `proxy_cache`, signed byte-passthrough, GET/HEAD-only proxying, 4xx/5xx journal logging, https-unless-loopback upstream assertion) |
 | `modules/attic-cache.nix` | host-side: `atticd` on loopback :4130 + idempotent per-repo cache bootstrap (public caches + public-key map) |
 | `modules/nested-kvm.nix` | host-side: `fegies.ci.nestedKvm` — vendor-agnostic nested-KVM guarantee (`kvm_amd`/`kvm-intel` nested=1 modprobe options + boot-blocking `fegies-ci-nested-kvm-check` oneshot; pool template + dispatcher require it) |
 | `modules/secrets.nix` | host-side: `fegies.ci.secrets` — first-boot host generation of the cache HMAC secret + atticd RS256 env file (`fegies-ci-secrets-gen` oneshot, generate-missing only, never overwrites; consumers default to the generated paths and order/want it) |

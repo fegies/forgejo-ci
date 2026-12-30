@@ -133,12 +133,21 @@ journalctl -u fegies-ci-secrets-gen -b
   overwritten; the unit logs only what it did (never secret values).
 
 - **Dispatcher**: `fegies-ci-pool-dispatch.service` (User=fegies-ci-pool,
-  `MemoryMax=64M`, `Restart=always`); polls the org jobs list and starts/stops
-  `fegies-ci-pool@<repo>.<handle>.service` via a polkit rule granting ONLY
-  `manage-units` start/stop on `fegies-ci-pool@*`. Template instances have no
-  `Restart=`; the dispatcher owns retry (`maxLaunchesPerHandle`, in memory,
-  lost on restart — reconcile is idempotent from systemd unit state + Forgejo).
-  No prune ledger, no prune/pool-reset timers.
+  `MemoryMax=64M`, `Restart=on-failure`, ordered after `dbus.socket`); polls
+  the org jobs list and starts/stops `fegies-ci-pool@<repo>.<handle>.service`
+  via a polkit rule granting ONLY `manage-units` start/stop on concrete
+  instance units (`^fegies-ci-pool@[a-zA-Z0-9_.-]+\.service$` — the bare
+  template `fegies-ci-pool@.service` and any non-instance name are not
+  granted). A crash-loop is bounded (`StartLimitBurst=5` /
+  `StartLimitIntervalSec=300`): five failed starts in 5 min leave the unit
+  failed, so a fatal config/credential error is visible in
+  `systemctl status fegies-ci-pool-dispatch` instead of restart-spamming
+  forever — fix the cause, then `systemctl reset-failed
+  fegies-ci-pool-dispatch && systemctl start fegies-ci-pool-dispatch`.
+  Template instances have no `Restart=`; the dispatcher owns retry
+  (`maxLaunchesPerHandle`, in memory, lost on restart — reconcile is
+  idempotent from systemd unit state + Forgejo). No prune ledger, no
+  prune/pool-reset timers.
 - **Orphan sweep**: the dispatcher DELETEs `fegies-ci-*` ephemeral runners
   that have no live unit/job dir (404 counts as success, API errors
   soft-fail), and removes stale job dirs under
@@ -150,9 +159,19 @@ journalctl -u fegies-ci-secrets-gen -b
   unused / 30 d absolute (built into `forgejo-runner`); listens on
   `127.0.0.1:4127` by default config.
 - **Nix mirror**: state in `/var/lib/fegies-ci-nix-mirror` (nginx `-p`
-  prefix: pid + LRU-capped `proxy_cache`); access logs are off on purpose —
-  debug cache hits *through the guest* via the `X-Fegies-Nix-Cache` response
-  header (MISS/HIT/EXPIRED).
+  prefix: pid + LRU-capped `proxy_cache`). Access logging is conditional:
+  2xx/3xx cache traffic stays silent (debug cache hits *through the guest*
+  via the `X-Fegies-Nix-Cache` response header — MISS/HIT/EXPIRED), while
+  **4xx/5xx responses are logged to the journal** (`access_log stderr
+  fegies_error if=…`; `journalctl -u fegies-ci-nix-mirror | grep
+  'fegies'`/status field). A burst of 403/404 lines is the signal for a
+  runaway guest loop or a mis-pointed upstream; there is no per-IP
+  `limit_req` because all guests share the slirp NAT source address
+  (10.0.2.15 → 10.0.2.2), so a per-IP bucket would be one fleet-wide bucket
+  and a tight one breaks parallel `nix` fetches — if a runaway loop appears,
+  locate the guest job and throttle it there (the mirror rejects non-GET/HEAD
+  methods outright, so the catch-all passthrough cannot be used to POST to
+  the origin).
 - **atticd**: state under `/var/lib/atticd` (sqlite `server.db` + `storage/`);
   per-repo public-key map `/var/lib/fegies-attic/cache-keys` (NDJSON,
   0644 — values are public by definition, nix.conf trust anchors); the
@@ -172,7 +191,10 @@ journalctl -u fegies-ci-secrets-gen -b
   slot template's future instances (`systemctl restart
   fegies-ci-pool-dispatch`; job instances read the credential at launch).
   Running job VMs are unaffected — the token never enters a VM, and its
-  ephemeral runner token is single-use.
+  ephemeral runner token is single-use. If the dispatcher is failed after a
+  crash-loop (`StartLimitBurst=5` in 5 min — e.g. the old file was removed
+  before the new one landed), the restart alone will not clear it:
+  `systemctl reset-failed fegies-ci-pool-dispatch` first, then start it.
 - **Read-only org dispatch token** (`dispatchTokenFile`, credential
   `fegies-ci-dispatch-token`): replace the file contents, then
   `systemctl restart fegies-ci-pool-dispatch`. Never enters a VM.
@@ -242,4 +264,15 @@ prerequisites for each):
   only; the e2e boots the mirror/upstream branch);
 - flake-registry `github:` fetch interception (mirror option exists for the
   registry JSON, default off);
+- mirror abuse hardening on a real host: the 4xx/5xx journal logging is
+  visible in `journalctl -u fegies-ci-nix-mirror` (unit-tested as config text
+  + runtime GET/HEAD-only; the journal path under systemd `StandardOutput`
+  was not exercised outside the test prefix), and real nested `nix` fetches
+  never trip a `limit_except` (GET/HEAD only by construction; every
+  proxying location answers 403 to non-GET/HEAD — `POST` is unit-tested);
+- dispatcher crash-loop bounds: kill the dispatcher 5× within 5 min on a
+  real host and confirm `systemctl status` shows `failed` with
+  `start-limit-hit` (the `StartLimitBurst=5`/`StartLimitIntervalSec=300`
+  unit config is asserted in the generated unit file; the live reset-failed
+  recovery path is not);
 - Podman labels phase (later phase, PLAN §6).
