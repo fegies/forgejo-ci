@@ -10,11 +10,11 @@
       lib = nixpkgs.lib;
       pkgs = nixpkgs.legacyPackages.${system};
 
-      # Build the direct-kernel boot artifacts for the per-job runner VM
-      # (WORKSTREAM C). Takes fegies.ci.runnerVm overrides as `runnerVm`,
-      # plus extra NixOS modules if needed. The flat attrset (see
-      # lib/mk-runner-image.nix for the full contract) is turned into the
-      # `ci-vm` linkFarm below (flake outputs must stay derivations).
+      # Build the direct-kernel boot artifacts for the per-job runner VM.
+      # Takes fegies.ci.runnerVm overrides as `runnerVm`, plus extra NixOS
+      # modules if needed. The flat attrset (see lib/mk-runner-image.nix) is
+      # turned into the `ci-vm` linkFarm below (flake outputs must stay
+      # derivations).
       mkRunnerImage =
         args: (import ./lib/mk-runner-image.nix) ({ nixpkgs = nixpkgs; } // args);
 
@@ -65,12 +65,9 @@
               secretFile = pkgs.writeText "dummy-attic-secret"
                 "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64=dummy-attic-secret";
             };
-            # Nested-KVM capability guarantee (vendor-appropriate: this
-            # dev box is AMD — kvm_amd nested=1 verified 2026-12-13;
-            # Intel hosts use kvm-intel nested=1): declarative modprobe
-            # option lines + boot-blocking check oneshot; the pool
-            # template (checked below) requires it only when the pool is
-            # enabled too.
+            # Nested-KVM capability guarantee: declarative modprobe option
+            # lines + boot-blocking check oneshot; the pool template
+            # (checked below) requires it only when the pool is enabled too.
             fegies.ci.nestedKvm.enable = true;
             fegies.ci.pool = {
               enable = true;
@@ -184,9 +181,9 @@
         # `fegies.ci.pool.image`, the option must default to this flake's
         # `packages.<system>.ci-vm` linkFarm (exact same store path), and a
         # minimal pool config (no image) must evaluate with no failed
-        # assertions. A direct `./modules` import (no flake wrapper) keeps
-        # the old requirement: the option has no value unless set — the
-        # fallback error is lazy, so merely NOT reading pool.image stays fine.
+        # assertions. A direct `./modules` import (no flake wrapper) has no
+        # default: the option must be set — the fallback error is lazy, so
+        # merely NOT reading pool.image stays fine.
         pool-default-image =
           let
             flakeHost = lib.nixosSystem {
@@ -557,7 +554,7 @@
           touch $out
         '';
 
-        # ── WORKSTREAM C: empirical kernel-free proof of the stage-2 tree ──
+        # ── kernel-free proof of the stage-2 squashfs tree ──────────────────
         #
         # The squashfs builder's manifest lists every store path the walk
         # gathered. For THIS pin the walk must contain ZERO store paths
@@ -1273,8 +1270,7 @@
             touch $out
           '';
 
-        # Sandbox-safe subset of an attic round-trip (the mission's
-        # atticd-roundtrip, minus the one half the build sandbox cannot do):
+        # Sandbox-safe subset of an attic round-trip:
         # boot atticd with a throwaway config + sqlite + local storage on
         # loopback, mint a scope-limited token via atticd-atticadm, create
         # the per-repo cache, then assert both sides of what the guests use:
@@ -1282,16 +1278,12 @@
         # the substituter endpoint GET /<cache>/nix-cache-info (public, no
         # token).
         #
-        # `attic push --no-closure` CANNOT run against the nix build
-        # sandbox: it needs a registered Nix store, but the sandbox mounts
-        # /nix/store read-only and has no /nix/var, so libnix falls back to
-        # an EMPTY chroot store in which no real store path is "valid"
-        # (verified against this pin's attic: everything up to and including
-        # `attic cache create` works in-sandbox, only the push half fails).
-        # The full round-trip (incl. NAR push + /nar fetch) therefore lives
-        # as an OPT-IN unittest — tests/test_scripts.py::AtticdRoundTripTests,
-        # gated on FEGIES_TEST_ATTICD_ROUNDTRIP=1 on a host shell with
-        # /nix/var (e.g. inside `nix develop`).
+        # `attic push --no-closure` cannot run against the nix build sandbox:
+        # it needs a registered Nix store, but the sandbox mounts /nix/store
+        # read-only and has no /nix/var. The full round-trip (incl. NAR push
+        # + /nar fetch) therefore lives as an opt-in unittest —
+        # tests/test_scripts.py::AtticdRoundTripTests, gated on
+        # FEGIES_TEST_ATTICD_ROUNDTRIP=1 on a host shell with /nix/var.
         atticd-roundtrip = pkgs.runCommand "fegies-ci-atticd-roundtrip" {
           nativeBuildInputs = with pkgs; [
             cacert

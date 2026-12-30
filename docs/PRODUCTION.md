@@ -2,8 +2,7 @@
 
 Per-host prerequisites and on-call runbook for the runner fleet. Work through
 this **before pointing a host at the production Forgejo**. Design context:
-[`PLAN.md`](PLAN.md) (§3 architecture, §4 security model, §7 verified vs.
-still-to-verify).
+[`PLAN.md`](PLAN.md); security model: [`THREAT-MODEL.md`](THREAT-MODEL.md).
 
 ## 1. Secrets to create
 
@@ -47,10 +46,10 @@ The **nix mirror has no secrets**: it is a signed byte-passthrough proxy of
 protect, nothing to rotate.
 
 Host-side files reach units via `LoadCredential` (or the atticd
-`environmentFile`) and never enter a job VM's reach except where §4 of PLAN
-says they do: the seed carries the runner uuid/token, the cache HMAC secret
-and the 9 h attic push token (see Residual risk below). The org runner token
-and the read-only dispatch token never enter a VM.
+`environmentFile`) and never enter a job VM except for the seed fields
+listed in [`THREAT-MODEL.md`](THREAT-MODEL.md): the ephemeral runner
+uuid/token, the cache HMAC secret and the runtimeMaxSec+60s attic push token. The org
+runner token and the read-only dispatch token never enter a VM.
 
 ## 2. Host kernel & KVM
 
@@ -59,19 +58,17 @@ and the read-only dispatch token never enter a VM.
   sysfs file decides on both vendors:
   `/sys/module/<vendor-module>/parameters/nested` must read `Y`/`1`, where
   the vendor module is `kvm_amd` on AMD hosts and `kvm_intel` (modprobe
-  alias `kvm-intel`) on Intel hosts. **This fleet's dev box is AMD** —
-  `kvm_amd` with `nested=1` verified 2026-12-13. The job VM boots with
+  alias `kvm-intel`) on Intel hosts. The job VM boots with
   `-cpu host`; without nested virt, guest VM tests either fail or crawl in
   emulation.
-  - Declarative form: `fegies.ci.nestedKvm.enable = true` writes BOTH
-    modprobe option lines (`options kvm-intel nested=1` +
-    `options kvm_amd nested=1` — the vendor-mismatching line is inert:
-    modprobe tolerates configuration for a not-loaded module) and installs
+  - Declarative form: `fegies.ci.nestedKvm.enable = true` writes both
+    modprobe option lines (`options kvm-intel nested=1` and
+    `options kvm_amd nested=1` — the mismatching line is inert) and installs
     `fegies-ci-nested-kvm-check.service` (boot oneshot; with the pool
     enabled, the slot template and dispatcher `require` it, so a failed
-    check blocks slot starts). If runtime state ever diverges from the static config (module
-    loaded before the options landed), the check fails LOUD in its journal
-    with the hypercall reload remedy: `modprobe -r kvm_amd kvm; modprobe
+    check blocks slot starts). If runtime state ever diverges from the static
+    config (module loaded before the options landed), the check fails loud in
+    its journal with the module reload remedy: `modprobe -r kvm_amd kvm; modprobe
     kvm_amd nested=1` (Intel hosts: `kvm_intel`) — or reboot after the
     options are configured. `systemctl status
     fegies-ci-nested-kvm-check` shows the verdict offline of any pool
@@ -111,8 +108,8 @@ The slot unit's `MemoryMax` is derived (`pool.memory + 512M`, `MemoryHigh`
 `memory + 256M`) and the slice `MemoryMax` is the sum over slots, so raising
 `fegies.ci.pool.memory` propagates automatically — but the VM must still fit
 inside the unit budget and the unit budget inside the host. The pool's
-`runtimeMaxSec` (default `2h30m`) must stay below the 9h attic token validity
-(asserted by the module) and above the guest job timeout (default 2h).
+`runtimeMaxSec` (default `2h30m`) must stay above the guest job timeout
+(default 2h). The per-job attic push token validity is `runtimeMaxSec` + 60 s.
 
 ## 4. On-call runbook
 
@@ -211,10 +208,9 @@ journalctl -u fegies-ci-secrets-gen -b
 - **Read-only org dispatch token** (`dispatchTokenFile`, credential
   `fegies-ci-dispatch-token`): replace the file contents, then
   `systemctl restart fegies-ci-pool-dispatch`. Never enters a VM.
-- **Per-repo PATs: gone** — no per-repo token files exist anymore.
 - **Attic push tokens: nothing to rotate by hand** — every launch mints a
-  fresh 9 h token (pattern-scoped to that repo's cache; validity asserted >
-  `runtimeMaxSec`); each job's token dies with its unit.
+  fresh `runtimeMaxSec` + 60 s token (pattern-scoped to that repo's cache);
+  each job's token dies with its unit.
 - **atticd RS256 secret** (only on suspected leak — including host
   compromise, since the file is 0440 root:fegies-ci-pool and thus readable by
   the launcher group — rotating invalidates every live attic token):
@@ -238,30 +234,12 @@ journalctl -u fegies-ci-secrets-gen -b
 
 ## 6. Residual risk (accepted, host-owned)
 
-The fw_cfg seed is readable by the guest for the VM's whole lifetime (it
-cannot be scrubbed from inside), and jobs run as the same user as the
-in-VM runner — so a malicious job can read the whole seed: uuid, ephemeral
-runner token, cache HMAC secret and the 9 h attic push token. The runner
-token is dead after the single job (server-enforced). The attic token is the
-deliberate exposure (the job's nix needs it to push build outputs); its
-blast radius is contained by construction — the dispatcher launches a job
-only for a waiting row whose `repo_id` maps to a configured repo, the token is
-pattern-scoped to **that repo's cache only**, its 9 h TTL outlives the 2h30m
-`RuntimeMaxSec` by construction, and atticd binds **host loopback**. The push hook's `pull_request`
-guard is depth-of-defense only (a malicious root job can bypass any in-VM
-guard), so a malicious fork-PR can poison **only its own repo's** cache for
-≤9 h — the same residual class as repo R trusting its own workflows. The
-cache HMAC secret remains the one cross-repo capability (forged Actions-cache
-requests for any repo until rotated). The long-lived secrets are only the
-two org tokens (registration + read-only dispatch) and atticd's RS256 secret
-file (§5). Note the RS256 key file is group-readable by `fegies-ci-pool`
-(0440, §1) because the slot units' `atticd-atticadm` wrapper reads it — a
-host-level compromise of the launcher user (not the guest) can therefore
-mint tokens for **any** cache, so rotate on any suspected host compromise
-(§5). The cache HMAC secret and the atticd RS256 file can be
-host-generated on first boot (`fegies.ci.secrets.enable`, §1) — generation
-does not change the residual, only who ran openssl and when. Full analysis:
-[`PLAN.md §4`](PLAN.md).
+The threat model, per-secret reachability and accepted residuals are in
+[`THREAT-MODEL.md`](THREAT-MODEL.md). In short: the fw_cfg seed (ephemeral
+runner token, cache HMAC secret, runtimeMaxSec+60s repo-scoped attic push
+token) is readable by the job for the VM's lifetime; the cache HMAC secret is the one
+cross-repo capability and the attic RS256 key file is group-readable by
+`fegies-ci-pool` — rotate both on suspected compromise (§5).
 
 ## 7. Live gates before production
 

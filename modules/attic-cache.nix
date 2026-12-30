@@ -1,28 +1,24 @@
-# Per-repository attic binary cache (WORKSTREAM B).
+# Per-repository attic binary cache.
 #
 # Runs atticd on host loopback (slirp maps 10.0.2.2 onto it for the job VMs).
 # One cache per configured pool repo (names are the single source of truth —
-# this module reads `config.fegies.ci.pool.repos` at eval, like the seed
-# builder does); the `fegies-ci-attic-bootstrap` oneshot creates the caches
-# and records each cache's PUBLIC key into ${keyFile}. Slot units then mint a
-# short-lived, pattern-scoped pull/push token per repo at job launch time
-# (lib/fegies-ci-dispatch fegies-ci-run) and put it into the VM seed; the guest
-# turns the fields into substituters + a post-build push hook (modules/vm-image.nix).
+# this module reads `config.fegies.ci.pool.repos` at eval); the
+# `fegies-ci-attic-bootstrap` oneshot creates the caches and records each
+# cache's public key into ${keyFile}. Slot units mint a short-lived,
+# pattern-scoped pull/push token per repo at job launch time
+# (lib/fegies-ci-dispatch fegies-ci-run) and put it into the VM seed; the
+# guest turns the fields into substituters + a post-build push hook
+# (modules/vm-image.nix).
 #
-# Host-header finding (verified against attic's source at the 26.11 pin's
-# vendored commit 7a19204df10d606c5070e6bb72615c3461900c05):
-#   * `restrict_host` (server/src/middleware.rs) compares the RAW `Host`
-#     header byte-for-byte against `allowed-hosts`; empty list = allow all;
-#     missing/invalid → 400, disallowed → 400. Entries must therefore spell
-#     host AND port exactly like the client does ("127.0.0.1:4130",
-#     "10.0.2.2:4130" — slirp forwards 10.0.2.2 to host loopback without
-#     rewriting the Host header).
-#   * `api-endpoint` is deliberately LEFT UNSET here: when missing, atticd
-#     synthesizes the per-request API endpoint from the (allowed) Host
-#     header, so host clients get http://127.0.0.1:4130/ and guests
-#     http://10.0.2.2:4130/ — with a fixed api-endpoint one class of clients
-#     would get unreachable URLs. The allowed-hosts pin keeps the synthesis
-#     inside the two legitimate values.
+# Host header handling:
+#   * atticd compares the raw `Host` header byte-for-byte against
+#     `allowed-hosts`; entries must spell host AND port exactly like the
+#     client does ("127.0.0.1:4130", "10.0.2.2:4130" — slirp forwards
+#     10.0.2.2 to host loopback without rewriting the Host header).
+#   * `api-endpoint` is left unset: atticd synthesizes the per-request API
+#     endpoint from the (allowed) Host header, so host clients get
+#     http://127.0.0.1:4130/ and guests http://10.0.2.2:4130/. The
+#     allowed-hosts pin keeps the synthesis inside the two legitimate values.
 {
   config,
   lib,
@@ -53,16 +49,15 @@ let
   # check-config, so this copy stays validated transitively.
   atticadmConfigFile = (pkgs.formats.toml { }).generate "fegies-ci-atticd.toml" config.services.atticd.settings;
 
-  # A build hook: without systemd-run (the upstream `atticd-atticadm`
-  # wrapper spawns a transient unit — wrong shape for calling from inside a
-  # hardened slot unit or a flake-check sandbox), this wrapper loads the
-  # signing secret straight from the atticd env file per invocation. Same
-  # contract: `atticd-atticadm make-token …`.
+  # Without systemd-run (the upstream `atticd-atticadm` wrapper spawns a
+  # transient unit, which does not work from inside a hardened slot unit),
+  # this wrapper loads the signing secret straight from the atticd env file
+  # per invocation. Same contract: `atticd-atticadm make-token …`.
   admWrapper = pkgs.writeShellScriptBin "atticd-atticadm" ''
     set -eu
     # Anything this wrapper or atticadm might create stays private.
     umask 077
-    # Caller-provided secret (bootstrap unit, tests) wins; else load it from
+    # Caller-provided secret wins; else load it from
     # the attic environmentFile the way systemd's EnvironmentFile would:
     # strip an optional `export ` prefix, quotes and whitespace, keep the
     # last assignment. Refuse a symlink or non-regular secret file — the
@@ -84,11 +79,9 @@ let
   '';
 
   # Per-repo cache bootstrap. Idempotent: `attic cache info` succeeds for an
-  # existing cache (create is only called when info 404s — atticd would
-  # answer CacheAlreadyExists otherwise, which the attic CLI reports as an
-  # error). Retention is only applied when the option sets it (default null:
-  # time-based GC stays off, left for later tuning — see the bootstrap
-  # comment at the `retention` branch).
+  # existing cache (create is only called when info 404s — atticd answers
+  # CacheAlreadyExists otherwise). Retention is only applied when the option
+  # sets it (default null: time-based GC stays off).
   bootstrapScript = pkgs.writeShellScript "fegies-ci-attic-bootstrap" ''
     set -euo pipefail
 
@@ -245,9 +238,8 @@ in
       example = "7d";
       description = ''
         Per-cache retention (`attic cache configure --retention-period`),
-        OFF by default — atticd GC then never discards by age (zero is the
-        global default anyway). Leave unset until real CI keep-sets prove a
-        period; a PR-highly-referenceable NAR is still "not old enough".
+        OFF by default — atticd GC then never discards by age. Leave unset
+        until real CI keep-sets prove a period.
       '';
     };
 
@@ -262,20 +254,14 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        # atticd only ever sees token-bound pull/push/create/… pattern
-        # checks plus storage — all fine as a dynamic user; the only thing
-        # we must NOT do is share the secret with more units than needed.
         assertion = cfg.retentionPeriod == null || cfg.repos != [ ];
         message = "fegies.ci.atticCache.retentionPeriod is set but fegies.ci.atticCache.repos is empty — no cache to apply it to.";
       }
       {
         # Repo names are passed to the bootstrap as a space-separated list
-        # (FEGIES_ATTIC_REPOS, looped over unquoted by the shell) and used as
-        # attic cache names — restrict them to the same charset pool.nix
-        # enforces so no name can split into extra words/flags. A leading `-`
-        # would be read as a flag by `attic cache info/create/configure` (e.g.
-        # `-x`) — the first char must be alphanumeric/underscore (also the
-        # pool's repo-name charset), so `-flag`-shaped names are rejected.
+        # and used as attic cache names — restrict them so no name can split
+        # into extra words, and reject a leading `-` (read as a flag by the
+        # attic CLI).
         assertion = lib.all (r: builtins.match "[a-zA-Z0-9_][a-zA-Z0-9_-]*" r != null) cfg.repos;
         message = "fegies.ci.atticCache.repos contains a name outside [a-zA-Z0-9_][a-zA-Z0-9_-]* (no leading `-`): (${lib.concatStringsSep ", " (lib.filter (r: builtins.match "[a-zA-Z0-9_][a-zA-Z0-9_-]*" r == null) cfg.repos)}).";
       }
@@ -330,14 +316,12 @@ in
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${bootstrapScript}";
-        # Everything the atticd DynamicUser exposes is chowned already; the
-        # key file is (re)installed 0644 because fegies-ci-pool slot units
-        # read it cross-user.
+        # The key file is (re)installed 0644 because fegies-ci-pool slot
+        # units read it cross-user.
         User = "fegies-ci-attic";
         Group = "fegies-ci-attic";
         StateDirectory = "fegies-attic";
-        # Same family as the cache-server unit (modules/cache-server.nix):
-        # no devices/kvm, strict fs, no SIG-capabilities, loopback only.
+        # Same hardening family as the cache-server unit.
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectHome = true;

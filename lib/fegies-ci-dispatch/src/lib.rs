@@ -1,8 +1,8 @@
 //! Shared types and pure helpers for the fegies-ci on-demand runner pool.
 //!
 //! Used by both binaries:
-//! - `fegies-ci-run`: per-job launcher (replaces fegies-ci-register.sh + fegies-ci-boot.sh)
-//! - `fegies-ci-dispatch`: dispatcher loop (slice 2)
+//! - `fegies-ci-run`: per-job launcher
+//! - `fegies-ci-dispatch`: dispatcher loop
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ pub const DEFAULT_REPO_DISK_SIZE: &str = "8G";
 pub const DEFAULT_QEMU: &str = "qemu-system-x86_64";
 pub const DEFAULT_MKFS: &str = "mkfs.ext4";
 pub const DEFAULT_NIC: &str = "user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15";
-pub const DEFAULT_ATTIC_VALIDITY: &str = "9h";
+pub const DEFAULT_ATTIC_VALIDITY: &str = "9060s";
 pub const DEFAULT_ATTIC_KEY_FILE: &str = "/var/lib/fegies-attic/cache-keys";
 pub const DEFAULT_ATTIC_ADM: &str = "atticd-atticadm";
 pub const DEFAULT_STATEDIR: &str = "/var/lib/fegies-ci-pool";
@@ -35,9 +35,9 @@ pub const DEFAULT_STATEDIR: &str = "/var/lib/fegies-ci-pool";
 /// `forgejo_url` is the host-view URL: the launcher uses it for the runner
 /// registration API call. The seed written into the guest normally carries the
 /// same URL (production serves one public URL to both sides). When the host and
-/// guest views differ (the e2e harness: host `127.0.0.1:<port>`, guest slirp
-/// alias `10.0.2.2:<port>`), `forgejo_guest_url` overrides the seed's
-/// `forgejo_url`; unset/empty ⇒ `forgejo_url` is used for both.
+/// guest views differ (e.g. a loopback test server reached through slirp
+/// `10.0.2.2:<port>`), `forgejo_guest_url` overrides the seed's `forgejo_url`;
+/// unset/empty ⇒ `forgejo_url` is used for both.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobConfig {
@@ -79,8 +79,8 @@ pub struct JobConfig {
     #[serde(default = "default_qemu")]
     pub qemu: String,
     /// Host-side ext4 formatter run on the three fresh per-job disks before
-    /// QEMU starts (the guest initrd no longer formats them). `None` / JSON
-    /// `null` disables formatting (the disks are then left untouched).
+    /// QEMU starts. `None` / JSON `null` disables formatting (the disks are
+    /// then left untouched).
     #[serde(default = "default_mkfs")]
     pub mkfs: Option<String>,
     #[serde(default)]
@@ -418,15 +418,14 @@ pub struct RegisterResponse {
 
 /// Build the QEMU argv for a job. `job_dir` holds seed.json, disks, sockets.
 /// Raw sparse disks (no qcow2, no discard=unmap); the three per-job drives
-/// use cache=unsafe: it drops host O_DSYNC/fsync per write, so guest fsyncs
-/// don't hit host durability. A host crash during a job loses the job; the
-/// job dir is removed; the disks are throwaway (no crash-safety requirement).
+/// use cache=unsafe: guest fsyncs don't hit host durability. A host crash
+/// during a job loses the job; the disks are throwaway (no crash-safety
+/// requirement).
 pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<String>> {
     let append = std::fs::read_to_string(&cfg.image.kernel_params)
         .with_context(|| format!("cannot read kernel params {}", cfg.image.kernel_params.display()))?;
-    // The shell script uses "$(cat …)" which strips trailing newlines. Also
-    // strip trailing `\r` so a CRLF-terminated kernel-params file does not
-    // hand the kernel a stray `\r` on the cmdline.
+    // Strip trailing newlines/`\r` so a CRLF-terminated kernel-params file
+    // does not hand the kernel a stray `\r` on the cmdline.
     let append = append.trim_end_matches(['\n', '\r']);
 
     let upper = job_dir.join("upper.raw");
@@ -455,9 +454,8 @@ pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<
         "-drive".into(), format!("file={},if=none,format=raw,cache=unsafe,id=disk-repo", repo.display()),
         "-device".into(), "virtio-blk-pci,drive=disk-repo,serial=fegies-repo".into(),
         // Explicit slirp network (guest static IP 10.0.2.15/24, gw + DNS
-        // 10.0.2.2 / 10.0.2.3 in modules/vm-image.nix): the guest no longer
-        // runs DHCP, so the slirp defaults are spelled out here as the single
-        // source of truth for both sides.
+        // 10.0.2.2 / 10.0.2.3 in modules/vm-image.nix): single source of
+        // truth for both sides.
         "-nic".into(), DEFAULT_NIC.into(),
         "-fw_cfg".into(), format!("name=opt/org.fegies/ci-seed,file={}", seed.display()),
         "-nographic".into(),
@@ -508,9 +506,8 @@ pub fn mkfs_ext4_args(device: &Path, label: &str) -> Vec<String> {
 /// Format `device` as a fresh throwaway no-journal ext4 with filesystem
 /// label `label`, by running `mkfs_bin` (path or PATH lookup; e.g.
 /// "mkfs.ext4" or an absolute e2fsprogs store path). Synchronous: the
-/// launcher does this for all three per-job disks BEFORE exec'ing QEMU, so
-/// the guest initrd only has to mount them (the initrd mkfs cost — ~1 s of
-/// the old boot — moves into launcher preparation on the host).
+/// launcher does this for all three per-job disks before exec'ing QEMU so
+/// the guest initrd only has to mount them.
 pub fn format_disk(mkfs_bin: &str, device: &Path, label: &str) -> Result<()> {
     let args = mkfs_ext4_args(device, label);
     let out = std::process::Command::new(mkfs_bin)
@@ -573,9 +570,8 @@ pub fn read_credential_raw(credentials_dir: &Path, name: &str) -> Result<String>
     Ok(raw)
 }
 
-/// Whole-request timeout for the launcher's HTTP client: a hung TCP/TLS
-/// handshake to Forgejo must not block registration (and with it the slot)
-/// until the unit's RuntimeMaxSec. Matches the dispatcher's client timeout.
+/// Whole-request timeout for the launcher's HTTP client: a hung Forgejo must
+/// not block registration (and with it the slot) until RuntimeMaxSec.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 /// TCP connect timeout for the launcher's HTTP client.
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -648,10 +644,9 @@ async fn register_runner_once(
 /// Register an ephemeral ORG-scoped runner:
 /// POST {forgejo_url}/api/v1/orgs/{org}/actions/runners
 /// body {"name", "description": "fegies-ci per-job VM (ephemeral)", "ephemeral": true}
-/// Accepts any 2xx and parses {id, uuid, token}.
-/// Retries up to `REGISTER_MAX_ATTEMPTS - 1` times with exponential backoff
-/// on transient failures (connect/timeout errors and 5xx responses) so a
-/// blip does not burn one of the dispatcher's per-handle launches.
+/// Accepts any 2xx and parses {id, uuid, token}. Retries up to
+/// `REGISTER_MAX_ATTEMPTS - 1` times with exponential backoff on transient
+/// failures (connect/timeout errors and 5xx responses).
 pub async fn register_runner(
     http: &reqwest::Client,
     cfg: &JobConfig,
@@ -660,8 +655,7 @@ pub async fn register_runner(
     register_runner_with_backoff(http, cfg, org_token, REGISTER_MAX_ATTEMPTS, REGISTER_RETRY_BACKOFF).await
 }
 
-/// `register_runner` with explicit attempt count and base backoff (tests use
-/// tiny values to exercise the retry path without sleeping for seconds).
+/// `register_runner` with explicit attempt count and base backoff.
 pub async fn register_runner_with_backoff(
     http: &reqwest::Client,
     cfg: &JobConfig,

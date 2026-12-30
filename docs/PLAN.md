@@ -11,11 +11,10 @@ Three hard properties:
 2. **Build caching works, but in a controlled manner** — per-repository
    scoped, bounded retention.
 3. **No long-lived credentials are available to the build itself.** (Design
-   target; accepted residuals — the fw_cfg seed's guest readability, which
-   now includes the short-lived per-repo attic push token — are documented in
-   §4.)
+   target; accepted residuals are documented in
+   [`THREAT-MODEL.md`](THREAT-MODEL.md).)
 
-## 2. Verified facts (research 2026-12)
+## 2. Platform facts
 
 - **nixpkgs module status.** `services.forgejo-runner` (nixpkgs PR
   [#529621](https://github.com/NixOS/nixpkgs/pull/529621), merged 2026-08) is the
@@ -36,9 +35,7 @@ Three hard properties:
   registration step. See
   [forgejo-sdk issue #148](https://codeberg.org/mvdkleijn/forgejo-sdk/issues/148).
   The on-demand pool registers **org-scoped** (one org token; repo taken from
-  the job row's `repo_id`) — per-repo PATs are not needed. (The repo-scoped
-  variant `POST /api/v1/repos/{owner}/{repo}/actions/runners`, operationId
-  `registerRepoRunner`, exists in the v15 swagger with the same shape.)
+  the job row's `repo_id`) — per-repo PATs are not needed.
 - **Jobs API is polling-only on v15**: `GET /api/v1/orgs/{org}/actions/runners/jobs?labels=<comma list>`
   returns a bare array (or `null` when empty) of `{id, attempt, handle, repo_id,
   runs_on, status, task_id}`; there is no block-until-job endpoint, no `ready`
@@ -47,8 +44,8 @@ Three hard properties:
   heuristic in §3). `GET /api/v1/orgs/{org}/repos` serves the `repo_id` → repo
   name map. `one-job --handle <h>` (FetchSingleTask RPC) needs Forgejo ≥15.
   Runner package pinned by nixos-26.11 is **forgejo-runner 13.3.0**.
-- **Runner list API has no registration timestamps** (verified against the
-  live v15.0.12 swagger): `GET /api/v1/orgs/{org}/actions/runners` is a bare
+- **Runner list API has no registration timestamps**: `GET
+  /api/v1/orgs/{org}/actions/runners` is a bare
   JSON array of `ActionRunner` (Gitea-style `page`/`limit` pagination,
   `X-Total-Count` header). Staleness bookkeeping is therefore ours: the
   dispatcher sweeps `fegies-ci-*` ephemeral runners with no live unit / job dir
@@ -66,8 +63,7 @@ Three hard properties:
   scoped to the triggering repository, read-only for fork PRs. It cannot be
   turned off (upstream intends to make it read-only outright). The one
   credential we deliberately add on top is the short-lived, repo-scoped attic
-  push token (§4). (Non-deliberate exposure — the fw_cfg seed's readability
-  to the job — is the accepted residual in §4.)
+  push token (see [`THREAT-MODEL.md`](THREAT-MODEL.md)).
 - **Containers-in-containers is fragile.** Rootless Podman inside a
   user-namespaced systemd-nspawn container hits known rough edges
   (crun `proc` mount EPERM, [podman #22218](https://github.com/containers/podman/issues/22218),
@@ -102,7 +98,8 @@ host (bare metal NixOS, /dev/kvm)
 │              POST /api/v1/orgs/fegies/actions/runners
 │              {"name":"fegies-ci-<repo>-<handle>","ephemeral":true}
 │              and mint the job's attic push token (atticd-atticadm
-│              make-token --sub fegies-ci-<repo>-<handle> --validity 9h
+│              make-token --sub fegies-ci-<repo>-<handle> --validity
+│              <runtimeMaxSec + 60s>
 │              --pull <repo-cache> --push <repo-cache> — no create/configure/
 │              delete grants)
 │           3. write seed.json (0600, incl. the job handle) + create three
@@ -155,28 +152,23 @@ Inside the VM (see `modules/vm-image.nix`):
   together, keeping Nix's hardlink/store-id assumptions intact; GC whiteouts
   land on the upper; `/var/log/journal` is created on the upper at
   activation). The three fresh ext4 disks are formatted **on the host by
-  the launcher before QEMU starts** (no `fegies-disks-init` initrd unit, no
-  initrd e2fsprogs/blkid (the initrd shell stays enabled for the pin's
-  initrd-find-nixos-closure bash script); the initrd only mounts them with the ext4
-  kernel module already in `boot.initrd.kernelModules`; ext4 is not in
-  `boot.initrd.supportedFilesystems` anymore — squashfs/overlay remain).
-  The squashfs lower, ext4 upper and overlay root must stay an initrd chain
+  the launcher before QEMU starts**; the initrd only mounts them (ext4 kernel
+  module in `boot.initrd.kernelModules`, ext4 not in
+  `boot.initrd.supportedFilesystems` so no e2fsprogs in the initrd).
+  The squashfs lower, ext4 upper and overlay root are an initrd chain
   (the overlay is the real root, mounted pre-pivot). Stage 2 mounts
-  `/tmp` and `/workspace` (`noCheck`, `noatime,errors=continue`); the known
-  failing units from the boot timing report are disabled:
-  `systemd-remount-fs` (cannot reconfigure the overlay rootfs; suppressed via
-  `systemd.suppressedSystemUnits` + `.enable = false`) and
-  `networking.firewall` (iptables absent from the closure).
+  `/tmp` and `/workspace` (`noCheck`, `noatime,errors=continue`);
+  `systemd-remount-fs` (cannot reconfigure the overlay rootfs) and
+  `networking.firewall` (iptables absent from the closure) are disabled.
 - **static guest networking (no DHCP)**: the guest sits on slirp with the
   explicit nic (`net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15`);
   `networking.useDHCP = false` (no dhcpcd, no `af_packet` module in the
   initrd) and `fegies-net-setup.service` assigns 10.0.2.15/24 + default
-  route via 10.0.2.2 on the first non-lo interface before the runner (which
-  keeps a default-route check as its second `ExecStartPre`);
-  `/etc/resolv.conf` is written statically with slirp's DNS `10.0.2.3`
-  (`networking.resolvconf.enable = false`).
+  route via 10.0.2.2 before the runner (which keeps a default-route check as
+  its second `ExecStartPre`); `/etc/resolv.conf` points at slirp's DNS
+  `10.0.2.3` (`networking.resolvconf.enable = false`).
 - **the guest store is deliberately kernel-free**: `boot.kernelModules = []`
-  (the vendored `systemd-modules-load` no-ops), `boot.nixStoreMountOpts = []`
+  (`systemd-modules-load` no-ops), `boot.nixStoreMountOpts = []`
   (the pin default would bind-remount the store read-only in stage 2 — fatal
   for single-user job builds), and the squashfs is cut from the *stage-2
   tree* with an in-builder guard that hard-fails if any kernel/initrd store
@@ -205,69 +197,37 @@ Inside the VM (see `modules/vm-image.nix`):
 
 ## 4. Security model
 
-| Secret | Lives in | Reachable by builds? |
-| --- | --- | --- |
-| Org API token (registration + orphan DELETE) | host only (`LoadCredential` as `runner-token` on the slot template; also used by the dispatcher's orphan sweep) | **No** — never enters a VM |
-| Read-only org dispatch token | host only (`LoadCredential` as `fegies-ci-dispatch-token` on `fegies-ci-pool-dispatch.service`; jobs list + repo map) | **No** — never enters a VM |
-| Ephemeral runner UUID/token | injected into the VM per boot | Yes — rides in the seed (same user as the runner); but server-enforced single-use: **dead after the job**, no residual risk |
-| Cache HMAC secret | host cache server + in-VM runner proxy (`LoadCredential`, enters VMs *inside the seed*) | **Yes — residual risk (below)**: jobs run as the same user as the proxy, so a malicious job can forge cache requests for any repo (cross-repo poisoning) until rotation |
-| Attic push token (per-repo) | minted on the host at slot start (`atticd-atticadm make-token`), rides the seed | **Yes — residual risk (below)**: by design — the job's nix needs it to push. Pattern-scoped to that repo's cache only (pull+push, no create/configure/delete grants), 9 h validity |
-| atticd RS256 secret | host only (atticd env file; tokens are signed through the `atticd-atticadm` wrapper, so it never lands in slot units) | **No** — never enters a VM |
-| Nix binary cache (pull-through mirror) | nginx `proxy_cache` in front of `cache.nixos.org`; `.narinfo` signatures pass through untouched | **No** — carries no secrets and no key material; guests verify substitutions with their own signature checks |
-| Guest store integrity | kernel-free squashfs (stage-2 tree only, not a complete closure) | caveat: guests must **not** run `nix-store --verify` — it would report missing references (kernel/initrd drvs are deliberately excluded) |
-| Registry credentials | nowhere | **No** — images are Nix-built; no registry logins |
-| Forgejo automatic run token | injected per run by Forgejo | Yes — platform-inherent: repo-scoped, short-lived, read-only for forks |
+The full threat model — assets, actors, per-secret reachability, mitigations
+and accepted residual risks — is in [`THREAT-MODEL.md`](THREAT-MODEL.md).
+The one-paragraph summary:
 
-**Residual risk (accepted; owned by the host operators).** The fw_cfg seed is
-readable by the guest for the VM's entire lifetime — the guest cannot scrub
-it — and jobs run as the *same user* as the in-VM runner (host backend), so a
-malicious job can read the whole seed: uuid, ephemeral runner token, cache
-HMAC secret and the attic push token. The attic token joins the seed **by
-design** (the job's nix must use it to push build outputs), so the question
-is blast radius, not exposure:
-
-- **org-scoped runners, repo from `repo_id`**: runners register org-wide, but
-  the dispatcher launches an instance only for a job row whose `repo_id` maps
-  to a configured pool repo; the per-job attic token is pattern-scoped to
-  **that repo's cache only** (`--pull <repo> --push <repo>`);
-- **9 h TTL**: the token dies with the job's `RuntimeMaxSec` (2h30m, validity
-  exceeds it by construction); **rotation is automatic** — each launch registers
-  a fresh runner and mints a fresh token;
-- **loopback-only servers**: the Actions cache server, atticd and the nix
-  mirror all bind host loopback; the remaining exposure is the host itself;
-- the **PR guard is depth-of-defense only**: the push hook skips
-  `pull_request` events, but a malicious root job can bypass any in-VM guard
-  (unset the variable, push by hand).
-
-Net: a malicious **fork-PR** can poison *only its own repo's* attic cache,
-for ≤9 h — the same residual class as repo R trusting its own workflows. The
-long-lived secrets are only atticd's RS256 secret file and the two org tokens
-(rotation procedures in [`PRODUCTION.md`](PRODUCTION.md)). The cache HMAC
-secret remains the one cross-repo capability (forged Actions-cache
-restore/save for any repo until rotated).
+- Long-lived host secrets (org runner token, read-only dispatch token, attic
+  RS256 signing key) never enter a job VM.
+- The fw_cfg seed is readable by the guest for the VM's whole lifetime and
+  carries the single-use ephemeral runner token, the shared cache HMAC
+  secret and (when attic is on) the runtimeMaxSec+60s repo-scoped attic push
+  token. The
+  runner token is dead after its one job; the attic token is pattern-scoped
+  to that repo's cache; the cache HMAC secret is the one cross-repo
+  capability (rotate on suspected compromise).
+- All cache services bind host loopback; jobs reach them only through QEMU
+  slirp. The dispatcher admits a job only for a waiting row whose `repo_id`
+  maps to a configured pool repo.
+- In-VM guards (push-hook PR skip, rendered `nix.conf`) are depth-of-defense
+  only.
 
 ## 5. Trade-offs accepted
 
 - **Nested KVM** for NixOS integration tests inside the job VM (~10–30%; needs
   host `kvm_intel nested=1` and `-cpu host` on the job VM). *Still to be
   verified live — §7 gate.*
-- **Boot latency** (serial-verified by the e2e harness): before the
-  boot-speed changes the runner's first poll happened **~11.9 s** after
-  kernel start (`[11.923]`, approx. 5 s of that was the slirp DHCP lease,
-  ~2 s initrd/switch-root, ~1 s initrd mkfs of the three disks, rest kernel
-  + stage-2). After them (host-side mkfs, static IP / no DHCP, disabled
-  failing units) the first poll is at kernel `[6.646]` — e2e `marker (a)`
-  boot complete after 6 s (was 7 s), poll window 3 s (was 8 s), wall 77 s
-  (was ~75–83 s). The initrd also lost e2fsprogs/blkid (`ext4` dropped from
-  `boot.initrd.supportedFilesystems`; the ext4 kernel module in
-  `boot.initrd.kernelModules` still mounts the upper): 27.8 → 27.0 MiB.
-  Negligible vs. multi-minute jobs.
+- **Boot latency**: cold VM boot to the runner's first poll is ~6.6 s after
+  kernel start (host-side mkfs, static IP/no DHCP, disabled failing units),
+  ~77 s wall for the e2e run. Negligible vs. multi-minute jobs.
 - **On-demand: polling latency**: Forgejo v15's jobs API is polling-only (no
   block-until-job, no webhooks before 17+), so a queued job waits up to
   `pollInterval` (default 10 s) before the dispatcher starts its unit — plus
-  the cold VM boot (runner's first poll `[6.646]` after kernel start,
-  e2e-verified after the boot-speed changes; was `[11.923]` before). Idle
-  cost is ~0 (no warm VMs; only the 64 M dispatcher).
+  the cold VM boot. Idle cost is ~0 (no warm VMs; only the 64 M dispatcher).
 - **Blocked-waiting ambiguity**: concurrency/`needs:`-held jobs also report
   `status == "waiting"` (no `ready` on v15), so a handle whose unit has not
   claimed a job after `claimTimeout` (default 60 s) is treated as blocked and
@@ -286,10 +246,8 @@ restore/save for any repo until rotated).
   ephemeral runners with no live unit/job dir (and removes stale job dirs
   after `diskGrace`), soft-failing on API errors; 404 counts as success. No
   ledger, no prune/reset timers.
-- **Attic tokens are 9 h, minted per launch**: validity must exceed the 2h30m
-  `RuntimeMaxSec` (asserted in `modules/pool.nix`: 9h validity > `runtimeMaxSec`), so a job's
-  token outlives its residency by at most ~6.5 h — scoped to one repo's cache,
-  dead weight, not a leverage point.
+- **Attic tokens are minted per launch, valid for `runtimeMaxSec` + 60 s**:
+  the token outlives the slot unit by only 60 s — scoped to one repo's cache.
 - **Raw sparse disks**: per-job disks are `set_len` sparse raw files in
   `/var/lib/fegies-ci-pool/jobs/<instance>/` (removed by the sweep); no
   qcow2/`qemu-img` and no `discard=unmap`; the three per-job drives ride
@@ -309,11 +267,8 @@ restore/save for any repo until rotated).
 - **Attic retention off by default**: atticd never discards by age until
   `fegies.ci.atticCache.retentionPeriod` is set (deliberately unset until
   proven against real CI keep-sets) — attic disk grows with what jobs push.
-- **Boot / shutdown**: cold VM boot to first poll `[6.646]` after kernel
-  start (e2e-verified; was `[11.923]` before the boot-speed changes —
-  launcher-side mkfs + static IP/no DHCP + disabled failing units); graceful
-  powerdown via guest agent (monitor `system_powerdown`), SIGTERM stops qemu
-  within 10 s.
+- **Boot / shutdown**: graceful powerdown via guest agent (monitor
+  `system_powerdown`), SIGTERM stops qemu within 10 s.
 - **Fail-loop retry**: template units carry no `Restart=` and
   `StartLimitIntervalSec = 0`; the dispatcher owns relaunch (in-memory
   `maxLaunchesPerHandle`, default 3) — no reset-failed timer needed.
@@ -338,13 +293,13 @@ restore/save for any repo until rotated).
 
 Before pointing a real host at the production Forgejo, work through
 [`PRODUCTION.md`](PRODUCTION.md): secrets, host kernel, sizing, on-call
-runbook, rotation, and the residual-risk statement (§4).
+runbook and rotation. The security model and accepted residuals are in
+[`THREAT-MODEL.md`](THREAT-MODEL.md).
 
 ## 7. Status of the Nix implementation
 
-**Verified 2026-12-30** (on-demand slices 1–5; nixos-26.11 pin,
-forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
-2026-12-12/13 facts retained below):
+**Verified 2026-12-30** (nixos-26.11 pin, forgejo-runner v13.3.0, target
+live Forgejo v15.0.14):
 
 - **Rust crate `lib/fegies-ci-dispatch`** (`fegies-ci-run` launcher +
   `fegies-ci-dispatch` dispatcher): **46 dispatcher + 25 launcher unit/
@@ -384,8 +339,8 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
     `MemoryMax = 64M`, `fegies-ci-dispatch-token` credential),
     `fegies-ci-vms.slice`, polkit rule; no `fegies-ci-prune` /
     `fegies-ci-pool-reset` units;
-  - `pool-repo-scoping` — old shell scripts + `modules/prune.nix` gone;
-    rendered dispatcher config carries `org`, `repos = [{name, slots}]`,
+  - `pool-repo-scoping` — rendered dispatcher config carries `org`,
+    `repos = [{name, slots}]`,
     `jobTemplate` (cacheUrl, attic serverUrl/keyFile/adm/validity, credential
     *names*);
   - `atticd-roundtrip` — sandbox-safe subset: boots atticd with throwaway
@@ -401,7 +356,7 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
   - `nix-mirror-runtime` — stub origin + real nginx on loopback: passthrough,
     TTLs, negative caching, lock collapse;
   - `direct-kernel-wiring` — the `ci-vm` linkFarm holds exactly the four
-    artifacts and `nixos.qcow2` is gone; kernel-params carry `console=ttyS0`
+    artifacts; kernel-params carry `console=ttyS0`
     + `init=<toplevel>/prepare-root`; dispatcher `jobTemplate.image` resolves
     to the four artifacts; `fegies-ci-run --print-argv` has
     `-kernel/-initrd/-append`, a read-only raw lower drive (no `cache=unsafe`),
@@ -415,7 +370,7 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
     in the job dir (`ga.sock`, `monitor.sock`); system.squashfs is a zstd
     squashfs;
   - `ci-vm-stage2-kernel-free` — walks the squashfs builder's manifest
-    (**641 store paths** for this pin), zero kernel/initrd matches;
+    (641 store paths for this pin), zero kernel/initrd matches;
   - `nested-kvm-host-wiring` — with `fegies.ci.nestedKvm.enable = true`
     (set on the all-on test host): both vendor option lines
     (`options kvm-intel nested=1` + `options kvm_amd nested=1`) land in
@@ -438,36 +393,23 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
   `nix develop -c python3 -m unittest discover -s tests -v`): the stdlib-only
   mock of the Forgejo v15.0.12 Actions API (**jobs list** labels superset +
   `:backend` strip, `null` empty, repo map `/orgs/{org}/repos`, `/_inspect/*
-  jobs/repos` + state-file persistence) and the remaining script contracts
-  (push-hook semantics: PR skip, `timeout 300`, never-fail; nested-KVM
-  check-script decision table; bash-syntax/shellcheck) and nginx mirror
-  runtime behavior. Register/prune/ledger contract tests moved to the crate
-  tests; host `register`/`boot`/`prune` scripts and `modules/prune.nix` are
-  deleted.
-- **e2e harness green** (`nix run .#e2e`, **E2E PASS, ~77 s wall**, boot
-  6 s): builds image + `fegies-ci-dispatch` package, drives a **dispatch
-  leg** against the mock (waiting job row with handle/repo_id/runs_on
-  returned by the org jobs list label filter + repo map resolves it),
-  materialises the per-run job dir/job.json, invokes `fegies-ci-run
-  <repo>.<handle>` (org-scoped ephemeral runner registration
-  `fegies-ci-<repo>-<handle>`, seed.json 0600 with `handle` and guest-view
-  `forgejo_url`, `runner.id`, raw sparse disks), boots the guest via direct
-  kernel, asserts the runner polls `/api/actions/`, the guest journal
-  carries the `fegies-ci: seed handle=<h>` marker, guest-agent socket under
-  the job dir, graceful monitor `system_powerdown`, and SIGTERM kill path
-  (second job dir). Serial evidence: squashfs lower `/nix-ro` + ext4 upper
-  `/nix-rt`, overlay root assembly, loopback cache-server bind, offline
-  journal decode proves clean shutdown. The e2e also asserts the host-side
-  mkfs (ext4 superblock magic 0xEF53 on all three disks) and the absence of
-  DHCP/dhcpcd activity in the guest journal. Boot/timing: the runner's first
-  poll is at kernel `[6.646]` (was `[11.923]` before the boot-speed
-  changes); e2e timings `boot=6s poll_open=3s powerdown=1s wall=77s`
-  (was `boot=7s poll_open=8s powerdown=2s wall=75s`).
+  jobs/repos` + state-file persistence), the push-hook semantics (PR skip,
+  `timeout 300`, never-fail), the nested-KVM check-script decision table, and
+  nginx mirror runtime behavior.
+- **e2e harness green** (`nix run .#e2e`, ~77 s wall, boot 6 s): builds the
+  image + `fegies-ci-dispatch` package, drives the dispatch leg against the
+  mock (waiting job row → repo map → job dir/job.json), invokes `fegies-ci-run
+  <repo>.<handle>` (ephemeral org runner registration, seed.json 0600, raw
+  sparse disks), boots the guest via direct kernel, asserts the runner polls
+  `/api/actions/`, the guest journal carries the `fegies-ci: seed handle=<h>`
+  marker, guest-agent socket, graceful monitor `system_powerdown`, the
+  SIGTERM kill path, host-side mkfs (ext4 superblock magic), and the absence
+  of DHCP/dhcpcd activity. Boot/timing: first poll at kernel `[6.646]`;
+  `boot=6s poll_open=3s powerdown=1s wall=77s`.
 - attic's `restrict_host` compares the **raw `Host` header byte-for-byte**
-  against `allowed-hosts` (verified against attic's source at the pin's
-  vendored commit) — entries must spell host AND port exactly like the client
-  (`127.0.0.1:4130` host, `10.0.2.2:4130` guests); `api-endpoint` is
-  deliberately unset so atticd synthesizes it from the (allowed) Host header.
+  against `allowed-hosts`: entries spell host AND port exactly like the
+  client (`127.0.0.1:4130` host, `10.0.2.2:4130` guests); `api-endpoint` is
+  deliberately unset so atticd synthesizes it from the allowed Host header.
 - Runner CLI flags verified against v13.3.0: `one-job --wait` and the global
   `--config`/`-c`; `one-job --handle <h>` relies on Forgejo ≥15
   `FetchSingleTask` (live gate below).
@@ -508,21 +450,17 @@ prerequisites: [`PRODUCTION.md`](PRODUCTION.md)):
 - **Guest attic-branch nix.conf render** — contract-tested only so far (unit
   tests drive the seed → `nix.conf`/push-hook render); the e2e boots the
   mirror/upstream branch. *(unverified end-to-end with a real attic seed)*
-- **Nested KVM inside the job VM** — the requirement the whole design leans
-  on. Vendor-appropriate host config (corrected from the earlier
-  Intel-only assumption): this fleet's dev box is **AMD** — `/sys/module/
-  kvm_amd/parameters/nested` = `1` verified 2026-12-13 — while Intel hosts
-  need `kvm-intel nested=1`. `fegies.ci.nestedKvm.enable = true` writes
-  both option lines declaratively and installs a boot-time check
-  (`fegies-ci-nested-kvm-check.service`, oneshot; pool template + dispatcher
-  `require` it). **Verified by e2e marker presence**; **the full live gate is
-  still pending**: an actual L3 nixos-VM test inside a job VM (L2 `-cpu
-  host` run, `/dev/kvm` visible in the guest, no device-cgroup denials).
+- **Nested KVM inside the job VM**: `fegies.ci.nestedKvm.enable = true`
+  writes both vendor option lines and installs the boot-time check
+  (`fegies-ci-nested-kvm-check.service`; pool template + dispatcher
+  `require` it). **Verified by e2e marker presence**; **still pending**: an
+  actual L3 nixos-VM test inside a job VM (L2 `-cpu host` run, `/dev/kvm`
+  visible in the guest, no device-cgroup denials).
 - **Real `actions/cache` round trip** against the host cache server:
   restore/save hit/miss *and* PR write isolation (fork-PR cache writes
   namespaced away from the base branch).
-- **Podman labels phase** (rootful Podman in-VM for `docker://` actions — the
-  §6 "Later phases" item) — not implemented in any form yet.
+- **Podman labels phase** (rootful Podman in-VM for `docker://` actions) —
+  not implemented yet.
 
 ## 8. References
 
@@ -532,10 +470,7 @@ prerequisites: [`PRODUCTION.md`](PRODUCTION.md)):
 - nixpkgs: `services.forgejo-runner`
   ([module](https://github.com/NixOS/nixpkgs/blob/master/nixos/modules/services/continuous-integration/forgejo-runner.nix),
   [PR #529621](https://github.com/NixOS/nixpkgs/pull/529621))
-- attic: `restrict_host` middleware (verified against attic's source at the
-  26.11 pin's vendored commit `7a19204df10d606c5070e6bb72615c3461900c05`);
-  nixpkgs `services.atticd`
+- attic: `restrict_host` middleware; nixpkgs `services.atticd`
 - systemd-nspawn device/userns background:
   [systemd-nspawn(1)](https://www.freedesktop.org/software/systemd/man/latest/systemd-nspawn.html),
   [podman #22218](https://github.com/containers/podman/issues/22218)
-- [NixOS 26.11 announcement](https://nixos.org/blog/announcements/2026/nixos-2611/)

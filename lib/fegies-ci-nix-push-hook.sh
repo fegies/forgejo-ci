@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
 # fegies-ci — nix post-build-hook that pushes build outputs to the repo's
-# attic cache (WORKSTREAM B).
+# attic cache.
 #
 # Pointed at via `post-build-hook = /run/fegies-ci/nix-push-hook.sh` inside
 # the runner unit's NIX_CONF_DIR (/run/fegies-ci/nix-conf/nix.conf, rendered
 # at boot by modules/vm-image.nix). The file at that path is a WRAPPER the
 # boot script renders from the seed (attic URL/token baked in + `exec` of
-# this env-parametrized script) — this file is only ever the logic, so
-# tests can drive the exact contract via env:
+# this env-parametrized script) — this file is only the logic, so tests can
+# drive it via env:
 #
-# Env contract (all rendered by the guest boot script, optional unless marked):
-#   FEGIES_ATTIC_CACHE     required — attic cache name (== repo name)
+# Env contract (rendered by the guest boot script, optional unless marked):
+#   FEGIES_ATTIC_CACHE       required — attic cache name (== repo name)
 #   FEGIES_ATTIC_SERVER_URL  required — attic base URL as seen from the VM
-#                          (e.g. "http://10.0.2.2:4130"; the hook derives the
-#                          server base for the attic client config from it)
-#   FEGIES_ATTIC_TOKEN     required — attic JWT minted at slot start
-#   OUT_PATHS              set by nix for post-build-hook: space-separated
-#                          store output paths of the just-finished derivation
-#   DRV_NAME               set by nix: informational only (journald context)
+#                            (e.g. "http://10.0.2.2:4130")
+#   FEGIES_ATTIC_TOKEN       required — attic JWT minted at slot start
+#   OUT_PATHS                set by nix: space-separated store output paths
+#                            of the just-finished derivation
+#   DRV_NAME                 set by nix: informational (journal context)
 #
 # Semantics (this script ALWAYS exits 0 — a push must never fail a build):
 #   1. no attic env / no OUT_PATHS        → silently nothing to do
 #   2. GITHUB_EVENT_NAME == pull_request  → skip (no push), exit 0
-#      (Forgejo mirrors the GITHUB_* variable set; fork PRs must not write
-#      into the base repo's cache. DEPTH-OF-DEFENSE ONLY: a malicious job
-#      runs as root in the VM and can unset the variable or push by hand —
-#      no in-VM guard is authoritative. The real blast-radius control is the
-#      repo-PINNED, pattern-scoped attic token: it only ever allows push to
-#      the triggering repo's own cache.)
+#      (Forgejo mirrors the GITHUB_* variable set. DEPTH-OF-DEFENSE ONLY: a
+#      malicious job runs as root in the VM and can unset the variable or
+#      push by hand — the real blast-radius control is the repo-scoped attic
+#      token, which only allows push to the triggering repo's own cache.)
 #   3. otherwise: `attic push --no-closure <cache> <paths>` via xargs, under
 #      `timeout 300` so a wedged push can never hang the build; failures are
 #      logged to stderr and swallowed.
@@ -96,9 +93,8 @@ toml_quote() {
 } > "$attic_cfg/attic/config.toml"
 
 echo "fegies-ci: nix-push-hook: pushing $OUT_PATHS to attic cache '$FEGIES_ATTIC_CACHE'" >&2
-# `timeout` bounds the whole push so a wedged atticd upload can neither hang
-# the build nor hold the slot for its remaining residency; `xargs` fans the
-# OUT_PATHS (space separated) into a single `attic push` invocation.
+# `timeout` bounds the whole push so a wedged atticd upload cannot hang the
+# build; `xargs` fans OUT_PATHS (space separated) into one `attic push` call.
 export XDG_CONFIG_HOME="$attic_cfg"
 if ! printf '%s\n' "$OUT_PATHS" |
     timeout 300 xargs "$attic_bin" push --no-closure "$FEGIES_ATTIC_CACHE"; then

@@ -1,6 +1,4 @@
-//! fegies-ci-run — per-job launcher for the on-demand runner pool.
-//!
-//! Replaces fegies-ci-register.sh + fegies-ci-boot.sh for one job:
+//! fegies-ci-run — per-job launcher for the on-demand runner pool:
 //!   fegies-ci-run <repo>.<handle>
 //! Reads $FEGIES_STATEDIR/jobs/<instance>/job.json (default statedir
 //! /var/lib/fegies-ci-pool), registers an ephemeral org runner, mints an
@@ -149,10 +147,8 @@ async fn run() -> Result<()> {
     };
 
     // 3. Seed + raw sparse disks, formatted as throwaway no-journal ext4
-    //    HERE (host side, before QEMU starts) when job.mkfs is set — the
-    //    guest initrd only mounts them. Formatting on the host is faster than
-    //    in the guest (the old fegies-disks-init initrd step cost ~1 s of the
-    //    boot, including e2fsprogs binary loading into the initrd).
+    //    here (host side, before QEMU starts) when job.mkfs is set — the
+    //    guest initrd only mounts them.
     let seed = build_seed(&cfg, &reg.uuid, &reg.token, &cache_secret, attic_seed);
     write_seed(&dir, &seed)?;
     // Filesystem labels must match modules/vm-image.nix (log + debugging aid).

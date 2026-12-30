@@ -1,109 +1,83 @@
 # Guest-side configuration of the per-job CI runner VM.
 #
-# This module is consumed by lib/mk-runner-image.nix inside a throwaway VM
-# image; importing it on a real host is pointless. The VM performs exactly one
-# job (forgejo-runner one-job, ephemeral semantics) and powers off afterwards.
+# Consumed by lib/mk-runner-image.nix when building the VM image; importing
+# this module on a real host is pointless. The VM performs exactly one job
+# (forgejo-runner one-job, ephemeral) and powers off.
 #
-# WORKSTREAM C — direct-kernel boot on a squashfs store + per-job overlay:
-#
-# The VM does not have a bootable disk anymore. fegies-ci-run (lib/fegies-ci-dispatch)
+# Direct-kernel boot on a squashfs store + per-job overlay: there is no
+# bootloader and no boot disk. fegies-ci-run (lib/fegies-ci-dispatch) boots
 #   -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
 #   -drive system.squashfs (read-only virtio disk, the store's lower layer)
 #   -drive upper.raw (sparse raw ext4 upper of the root overlay)
 #   -drive tmp.raw / repo.raw (sparse raw per-job ext4 disks)
-# The three per-job disks are NO-JOURNAL ext4 (ephemeral, throwaway, single
-# boot), formatted on the HOST by the launcher (fegies-ci-run, job.json
-# `mkfs`, feature flags see mkfs_ext4_args in lib/fegies-ci-dispatch) BEFORE
-# QEMU starts — the initrd only mounts them. No blkid/mkfs/ext4 e2fsprogs
-# tools live in the initrd anymore; the initrd needs only the ext4 kernel
-# module to mount the upper disk.
+# The three per-job disks are no-journal ext4 (ephemeral, single boot),
+# formatted on the host by the launcher (job.json `mkfs`, flags in
+# mkfs_ext4_args in lib/fegies-ci-dispatch) before QEMU starts; the initrd
+# only mounts them. The initrd needs only the ext4 kernel module.
 #
 # ROOT LAYOUT (single overlayfs over the whole /nix tree):
 #
 #   fileSystems."/" = overlayfs
 #       lowerdir=/nix-ro   (the squashfs disk, mounted read-only, layout:
-#                           nix/store/... — the mission's "lowerdir=
-#                           /squashfs/nix-store", reshaped as one hop so the
-#                           overlay grammar stays simple)
+#                           nix/store/...)
 #       upperdir=/nix-rt/upper + workdir=/nix-rt/work on the nix-upper ext4
-#   → / is a writable overlay of the WHOLE /nix tree: the sqlite DB inside
+#   → / is a writable overlay of the whole /nix tree: the sqlite DB inside
 #   /nix/var/nix/db rides the same overlay (keeps Nix's hardlink/store-id
 #   assumptions intact; GC whiteouts land in the upper), /etc and /var
 #   (incl. the persisted journal in /var/log/journal) are created on the
-#   upper at activation time (stage-2's prepare-root re-runs the activation
-#   at every boot — this pin's systemd-initrd contract — so nothing was
-#   pre-baked into the squashfs).
+#   upper at activation time (the stage-2 prepare-root re-runs activation at
+#   every boot, so nothing is pre-baked into the squashfs).
 #
-#   Also on the per-job ext4 disks: /tmp (tmp disk, noatime, errors=continue) and the runner
-#   workspace (repo disk) at /workspace — the runner config's
-#   host.workdir_parent key (verified against the vendored forgejo-runner
-#   config example, `host:` section: "The parent directory of a job's
-#   working directory", NOT the `container:` option) below.
+#   Per-job ext4 disks: /tmp (tmp disk, noatime, errors=continue) and the
+#   runner workspace (repo disk) at /workspace — the runner config's
+#   host.workdir_parent key ("the parent directory of a job's working
+#   directory", not the container: option).
 #
-# KERNEL-FREE STAGE-2 TREE (contracts of the sqfs builder, see
-# lib/mk-runner-image.nix): this module neutralizes every NixOS mechanism
-# that would otherwise pull the kernel drv into the *real-root* store:
+# KERNEL-FREE STAGE-2 TREE (see lib/mk-runner-image.nix): the squashfs is cut
+# from the stage-2 tree and must not contain the kernel drv, so this module
+# neutralizes every NixOS mechanism that would pull it into the real-root
+# store:
 #
-#   * no bootloader at all (direct -kernel/-initrd boot) — the diet toplevel
-#     the builder copies carries no grub/bootspec/kernel bits.
+#   * no bootloader — the diet toplevel the builder copies carries no
+#     grub/bootspec/kernel bits.
 #   * `boot.kernelModules = []`: the generated /etc/modules-load.d/nixos.conf
-#     is empty, so the vendored systemd-modules-load.service (it stays
-#     installed) runs systemd-modules-load with zero entries and exits 0 —
-#     a guaranteed no-op, the unit does NOT fail at boot. Nothing loads
-#     modules from the real root anymore, which is exactly what makes the
-#     squashfs's kernel-free exclusions sound. udev coldplug in the real
-#     root may still emit modprobes for unclaimed modalias; those fail
-#     harmlessly (no /lib/modules in the store — kmod answers "not found").
-#   * the ENTIRE appliance module set therefore lives in the INITRD:
-#     kvm/kvm-amd/kvm-intel (nested KVM: one mismatch/modprobe miss on the
-#     running arch is expected and tolerated by systemd-modules-load's
-#     SuccessExitStatus, as before; the nested=1 modprobe options ride
-#     along via boot.extraModprobeConfig — see
-#     fegies.ci.runnerVm.nestedKvmHostPassthrough below, and the fegies-ci
-#     nested-kvm status ExecStartPre marker in the runner unit), overlay +
-#     squashfs + ext4 (the root chain), virtio networking |storage|PCI,
-#     qemu_fw_cfg (CONFIG_FW_CFG_SYSFS=m
-#     in this pin — the seed is read from /sys/firmware/qemu_fw_cfg which is
-#     populated by the module pre-pivot, and modules loaded pre-pivot stay
-#     resident), and virtio_console (deviation from the mission's driver set:
-#     REQUIRED — nothing else binds the qemu guest-agent virtio-serial port
-#     once the real root cannot load modules anymore).
-#   * virtio_scsi is NOT in the list: this pin's kernel is CONFIG_VIRTIO_SCSI=n
-#     and no SCSI device is present (documented deviation).
+#     is empty, so systemd-modules-load.service runs with zero entries and
+#     exits 0. Nothing loads modules from the real root (udev coldplug
+#     modprobes fail harmlessly: there is no /lib/modules in the store).
+#   * the whole appliance module set lives in the INITRD: kvm/kvm-amd/
+#     kvm-intel (nested KVM; the mismatching vendor module fails harmlessly
+#     via SuccessExitStatus, the nested=1 options ride along via
+#     boot.extraModprobeConfig — see fegies.ci.runnerVm.nestedKvmHostPassthrough
+#     and the nested-kvm status ExecStartPre marker), overlay + squashfs +
+#     ext4 (root chain), virtio networking/storage/PCI, qemu_fw_cfg (the seed
+#     is read from /sys/firmware/qemu_fw_cfg, populated pre-pivot; modules
+#     loaded pre-pivot stay resident), and virtio_console (required for the
+#     qemu guest-agent virtio-serial port).
+#   * virtio_scsi is not in the list: the pin's kernel has
+#     CONFIG_VIRTIO_SCSI=n and no SCSI device is present.
 #   * `boot.initrd.includeDefaultModules = false` keeps the SATA/NVMe/SCSI
-#     default set out (drive bytes: everything the appliance touches is
-#     above).
+#     default set out (everything the appliance touches is listed above).
 #
-# WORKSTREAM B. The runner unit owns the whole nix config for the job:
+# The runner unit owns the whole nix config for the job:
 #
-#   * `nix.daemon.enable = false` (supported by this pin,
-#     nixos/modules/services/system/nix-daemon.nix). Without the daemon, nix
-#     runs single-user inside the *invoking process* — the job's own
-#     environment (root of the runner unit). That is what makes the
-#     post-build push hook workable: NIX_CONF_DIR (our /run/fegies-ci/
-#     nix-conf) is inherited by exactly the processes the unit + job spawn,
-#     and post-build-hook runs *inside* the invoking nix process with the
-#     job's env — no daemon boundary to cross to learn OUT_PATHS or to watch
-#     GITHUB_EVENT_NAME.
-#   * CRITICAL: the pin's default `boot.nixStoreMountOpts` sets the store
-#     read-only in stage 2 (`mount --bind /nix/store` + `remount,ro`) — that
-#     is meant for the new unprivileged daemon, and single-user builds would
-#     fail to write the store. We clear `boot.nixStoreMountOpts = []` so the
-#     stage-2 remount dance is skipped entirely and the store stays the
-#     writable overlay upper that jobs build into.
-#   * At boot, the seed's OPTIONAL attic fields
-#     (nix_cache_url/token/name/public_key) turn into a full
-#     /run/fegies-ci/nix-conf/nix.conf (substituters, trust keys,
-#     post-build-hook) plus /run/fegies-ci/nix-push-hook.sh; missing attic
-#     fields = "mirror/upstream only" (backward AND forward compatible).
-#   * `http://10.0.2.2:4129` below is the CONVENTION of the parallel
-#     nix-mirror workstream (host-side proxy on 4129, slirp gateway from the
-#     guest). Nix falls back to the next substituter when it is absent, so
-#     this remains safe until that module lands.
-#
-# NOTE: guest config exercised end-to-end by the e2e harness (boot → seed
-# read → config render → runner poll → poweroff; see docs/PLAN.md §7);
-# executing a REAL Forgejo task (`one-job` receiving a job) remains a §7 gate.
+#   * `nix.daemon.enable = false` (supported by this pin). Without the
+#     daemon, nix runs single-user inside the invoking process — the job's
+#     environment (root of the runner unit). That makes the post-build push
+#     hook workable: NIX_CONF_DIR (our /run/fegies-ci/nix-conf) is inherited
+#     by the processes the unit and job spawn, and post-build-hook runs
+#     inside the invoking nix process with the job's env — no daemon boundary
+#     to cross to learn OUT_PATHS or GITHUB_EVENT_NAME.
+#   * `boot.nixStoreMountOpts = []`: the pin's default remounts /nix/store
+#     read-only in stage 2 (for the unprivileged daemon), which would break
+#     the single-user builds. Clearing it skips the remount and keeps the
+#     store the writable overlay upper that jobs build into.
+#   * At boot, the seed's optional attic fields (nix_cache_url/token/name/
+#     public_key) turn into /run/fegies-ci/nix-conf/nix.conf (substituters,
+#     trust keys, post-build-hook) plus /run/fegies-ci/nix-push-hook.sh;
+#     missing attic fields = "mirror/upstream only".
+#   * The guest substitutes from `http://10.0.2.2:4129` (the host-side nix
+#     mirror, slirp gateway). Nix falls back to the next substituter when it
+#     is absent.
 {
   config,
   lib,
@@ -216,13 +190,11 @@ let
     exit 1
   '';
 
-  # Guest journal marker (nested-KVM observability, docs/PLAN.md §7): ONE
-  # stable-format ExecStartPre line emitted at every boot —
+  # Guest journal marker (nested-KVM observability): ONE stable-format
+  # ExecStartPre line emitted at every boot —
   #   fegies-ci: nested-kvm status: dev-kvm=<present|missing> kvm-intel-nested=<value|absent> kvm-amd-nested=<value|absent>
   # Values are read from the guest's sysfs and tolerated per-field (absent
   # = module/parameter missing or unreadable); no sleeps, well under 1 s.
-  # The e2e harness asserts the line's PRESENCE in the decoded guest
-  # journal (values are hardware-dependent and NOT asserted).
   nestedKvmStatusScript = pkgs.writeShellScript "fegies-ci-nested-kvm-status" ''
     set -euo pipefail
     export PATH="${lib.makeBinPath [ pkgs.coreutils ]}"
@@ -249,10 +221,9 @@ ${concatMapStrings (label: "        - ${label}\n") cfg.labels}
       timeout: ${cfg.timeout}
       fetch_interval: ${cfg.fetchInterval}
     host:
-      # WORKSTREAM C: the runner workspace rides the per-job repo disk
-      # (mounted at /workspace, see fileSystems below). Verified against the
-      # vendored forgejo-runner config example (`host:` section): "The
-      # parent directory of a job's working directory." Default absent →
+      # The runner workspace rides the per-job repo disk, mounted at
+      # /workspace (see fileSystems below). `host.workdir_parent` is the
+      # parent directory of a job's working directory; default absent →
       # $HOME/.cache/act/.
       workdir_parent: /workspace
     server:
@@ -301,15 +272,13 @@ ${concatMapStrings (label: "        - ${label}\n") cfg.labels}
   # env + `exec`s this.
   pushHookScript = ./../lib/fegies-ci-nix-push-hook.sh;
 
-  # Official cache.nixos.org signing key — copied EXACTLY from this pin's
-  # nixos/modules/config/nix.nix (the NixOS module's own
-  # `nix.settings.trusted-public-keys`; the same key NixOS ships to every
-  # machine's /etc/nix/nix.conf). Not the garbled version floating around in
-  # docs.
+  # Official cache.nixos.org signing key — the same key NixOS ships in
+  # nix.settings.trusted-public-keys.
   upstreamCacheKey = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
-  # Parallel workstream convention: a host-side nix mirror on port 4129,
-  # reachable from the VM through slirp (10.0.2.2 → host loopback).
+  # Host-side nix mirror on port 4129, reachable from the VM through slirp
+  # (10.0.2.2 → host loopback). Must match fegies.ci.nixMirror.port (asserted
+  # in modules/pool.nix).
   mirrorUrl = "http://10.0.2.2:4129";
 in
 {
@@ -367,63 +336,48 @@ in
       default = true;
       description = ''
         Pass the nested-KVM modprobe options through to the appliance so the
-        L1 guest's kvm vendor module (loaded from the INITRD, see
-        `boot.initrd.kernelModules`) exposes nested virtualization —
-        pipeline test-VMs inside a job can then boot their own NixOS VMs
-        with `-cpu host`.
+        guest's kvm vendor module (loaded from the INITRD, see
+        `boot.initrd.kernelModules`) exposes nested virtualization — NixOS VM
+        tests inside a job can then boot their own VMs with `-cpu host`.
 
-        Vendor-appropriate and host-state-dependent: this fleet's dev box is
-        AMD (`kvm_amd nested=1` verified 2026-12-13) — inside the guest the
-        line for the matching CPU is the active one, the mismatching line is
-        inert (modprobe tolerates configuration for a not-loaded module).
+        Inside the guest the line for the matching CPU is active; the
+        mismatching line is inert (modprobe tolerates configuration for a
+        module it does not load).
 
-        WHERE the options live in this pin (nixpkgs nixos-26.11, pin
-        4d32be5ef474bfdd57d7074c70e61e1f029b62af): there is NO
-        `boot.initrd.extraModprobeConfig`. The appliance loads kvm-*
-        from the INITRD, and `nixos/modules/system/boot/systemd/initrd.nix`
-        copies the real root's modprobe config into the initrd AT BUILD
-        TIME (`"/etc/modprobe.d/nixos.conf".source =
-        config.environment.etc."modprobe.d/nixos.conf".source`; the file
-        carries `boot.extraModprobeConfig`, see
-        `system/boot/modprobe.nix`), while modprobe inside the initrd reads
-        `/etc/modprobe.d` INSIDE the initrd. So ONE setting —
-        `boot.extraModprobeConfig` — is the authoritative initrd-time
-        channel (verified empirically against the built initrd's cpio). The
-        same file also lands in the real root (harmless: nothing loads
-        modules there, `boot.kernelModules = []`).
+        The kvm-* modules load from the INITRD, and this pin's systemd initrd
+        copies the real root's `/etc/modprobe.d/nixos.conf` into the initrd at
+        build time (there is no `boot.initrd.extraModprobeConfig`). One
+        setting — `boot.extraModprobeConfig` — is therefore the authoritative
+        initrd-time channel. The same file also lands in the real root
+        (harmless: nothing loads modules there, `boot.kernelModules = []`).
       '';
     };
   };
 
   config = mkIf cfg.enable {
-    # ── direct-kernel boot (WORKSTREAM C) ─────────────────────────────────
-    # No bootloader: fegies-ci-run (lib/fegies-ci-dispatch) boots -kernel/-initrd directly
-    # (see modules/pool.nix + lib/mk-runner-image.nix for the layout).
+    # ── direct-kernel boot ────────────────────────────────────────────────
+    # No bootloader: fegies-ci-run (lib/fegies-ci-dispatch) boots -kernel/-initrd
+    # directly (see modules/pool.nix + lib/mk-runner-image.nix).
     boot.loader.grub.enable = false;
     # Nothing is partitioned; growPartition is moot without a root disk.
     boot.growPartition = false;
     boot.loader.timeout = lib.mkDefault 0;
 
     # Boot unattended on serial console; the pool runs qemu -nographic and
-    # passes the whole cmdline via FEGIES_KERNEL_PARAMS (-append).
+    # passes the whole cmdline as -append.
     boot.kernelParams = [ "console=ttyS0" ];
 
-    # WORKSTREAM C: keep the store WRITABLE. The default
-    # `boot.nixStoreMountOpts = [ "x-initrd.mount" "ro" "nodev" "nosuid" ]`
-    # bind-remounts /nix/store read-only in stage 2 ("systemd-store read-only
-    # for the new daemon") — fatal for the single-user builds the runner
-    # unit performs (`nix.daemon.enable = false` below means jobs are the
-    # ones writing the store). With an empty list the stage-2 remount dance
-    # in stage-2-init.sh is skipped entirely (see `missing_opts` there).
+    # Keep the store writable: the pin's default remounts /nix/store read-only
+    # in stage 2 (for the unprivileged daemon), which would break the
+    # single-user builds the runner unit performs (`nix.daemon.enable = false`
+    # means jobs write the store). An empty list skips the stage-2 remount.
     boot.nixStoreMountOpts = [ ];
 
-    # The whole appliance module set is baked into the INITRD (see the
-    # header: kernel/modules must stay out of the store tree). Module
-    # loading from the real root is neutralized: kernelModules = [] ⇒ the
-    # generated /etc/modules-load.d/nixos.conf is empty and the vendored
-    # systemd-modules-load.service exits 0 doing nothing (SuccessExitStatus
-    # 0 1 also swallows expected modprobe misses, e.g. the kvm variant not
-    # matching the guest CPU).
+    # The appliance module set is baked into the INITRD. Module loading from
+    # the real root is neutralized: kernelModules = [] ⇒ the generated
+    # /etc/modules-load.d/nixos.conf is empty and systemd-modules-load.service
+    # exits 0 doing nothing (SuccessExitStatus 0 1 also swallows expected
+    # modprobe misses, e.g. the kvm variant not matching the guest CPU).
     boot.kernelModules = [ ];
     boot.initrd.includeDefaultModules = false;
     boot.initrd.kernelModules = [
@@ -451,20 +405,15 @@ in
       "virtio_console" # guest-agent virtio-serial needs it pre-pivot
     ];
 
-    # Nested-KVM passthrough (default on): the option lines below apply to
-    # the kvm vendor module at LOAD time — and the kvm-* modules load in the
-    # INITRD (see boot.initrd.kernelModules above). The authoritative
-    # channel in this pin is boot.extraModprobeConfig (described in the
-    # option above): the initrd's systemd builder copies the real root's
-    # /etc/modprobe.d/nixos.conf into the initrd, and modprobe in the initrd
-    # reads it there — one setting reaches both /etc trees. The vendor-
-    # mismatching line is inert (modprobe tolerates options for a
-    # not-loaded module); the fleet's dev box is AMD (kvm_amd nested=1
-    # verified 2026-12-13), Intel hosts activate kvm-intel at load.
+    # Nested-KVM passthrough (default on): the option lines apply to the kvm
+    # vendor module at load time; the kvm-* modules load in the INITRD (see
+    # boot.initrd.kernelModules above) and the initrd copies the real root's
+    # /etc/modprobe.d/nixos.conf in, so boot.extraModprobeConfig is the
+    # authoritative channel (see the option above). The mismatching vendor
+    # line is inert.
     boot.extraModprobeConfig = lib.mkIf cfg.nestedKvmHostPassthrough ''
-      # fegies.ci.runnerVm.nestedKvmHostPassthrough: nested virt for L2
-      # test-VMs inside this appliance (-cpu host). Copied into the INITRD
-      # by systemd/initrd.nix (see the option description for pin evidence).
+      # fegies.ci.runnerVm.nestedKvmHostPassthrough: nested virt for VMs
+      # inside this appliance (-cpu host).
       options kvm-intel nested=1
       options kvm_amd nested=1
     '';
@@ -542,52 +491,41 @@ in
     };
 
     # The initrd mounts the squashfs lower (squashfs.ko), the ext4 upper
-    # (ext4.ko) and the overlay root (overlay.ko) pre-pivot. Stage-1 derives
-    # the neededForBoot overlay entry automatically; the kernel modules are
-    # already in boot.initrd.kernelModules above (`ext4`, `squashfs`,
-    # `overlay`), so the initrd does NOT list ext4 in
-    # supportedFilesystems anymore — that entry only pulled e2fsprogs
-    # (mkfs.ext4/blkid/fsck) into the initrd, and the mkfs moved to the
-    # launcher (the initrd mounts are static systemd units, not
-    # fstab-generated fsck jobs). Stage 2 still has ext4 (system
-    # supportedFilesystems from fileSystems).
+    # (ext4.ko) and the overlay root (overlay.ko) pre-pivot. The kernel
+    # modules are already in boot.initrd.kernelModules above (`ext4`,
+    # `squashfs`, `overlay`); ext4 is NOT listed in supportedFilesystems so
+    # the initrd does not pull e2fsprogs (mkfs.ext4/blkid/fsck) — the disks
+    # are formatted on the host by the launcher and the initrd mounts are
+    # static systemd units, not fstab-generated fsck jobs. Stage 2 still has
+    # ext4 (from fileSystems).
     boot.initrd.supportedFilesystems = {
       squashfs = true;
       overlay = true;
       ext4 = false;
     };
 
-    # No custom shell scripts in the initrd anymore (the disks-init unit and
-    # its blkid/mkfs extraBin are gone): our initrd work is native systemd
-    # mounts + module loading. The initrd shell stays enabled (true) because
-    # this pin's initrd-find-nixos-closure.service (systemd/initrd.nix) is
-    # still a bash script and needs the interpreter; disabling it made the
-    # service fail → emergency shell.
+    # The initrd shell stays enabled because this pin's
+    # initrd-find-nixos-closure.service is a bash script and needs the
+    # interpreter.
     boot.initrd.systemd.shell.enable = true;
 
     # initrd: mirror the stage-2 systemd-modules-load success semantics
-    # (kernel.nix applies SuccessExitStatus 0 1 there): loading
-    # kvm/kvm-amd/kvm-intel can fail for one of the pair on a given guest
-    # CPU — that is expected and must not fail the unit in the initrd.
+    # (kernel.nix applies SuccessExitStatus 0 1 there): loading one of the
+    # kvm vendor modules can fail on a given guest CPU — that is expected
+    # and must not fail the unit in the initrd.
     boot.initrd.systemd.services."systemd-modules-load" = {
       serviceConfig.SuccessExitStatus = "0 1";
     };
-
-    # The three per-job disks are formatted on the HOST by the launcher
-    # (fegies-ci-run job.mkfs, before exec'ing QEMU); no initrd disks-init
-    # unit exists anymore.
 
     # ── static guest networking (no DHCP) ───────────────────────────────
     # The VM is an appliance on QEMU slirp user networking with fixed
     # addresses (DEFAULT_NIC in lib/fegies-ci-dispatch: net=10.0.2.0/24,
     # host=10.0.2.2, dhcpstart=10.0.2.15): guest 10.0.2.15/24, gateway
-    # 10.0.2.2, DNS 10.0.2.3. No dhcpcd (saves the ~5 s lease round trip and
-    # a daemon), no DHCP at all — networking.useDHCP = false keeps the
-    # dhcpcd package and unit out of the closure.
+    # 10.0.2.2, DNS 10.0.2.3. No DHCP at all — networking.useDHCP = false
+    # keeps dhcpcd out of the closure.
     networking.useDHCP = false;
-    # DNS: /etc/resolv.conf is normally generated by resolvconf (dhcpcd used
-    # to feed it via resolvconf). With DHCP gone, point it at slirp's DNS
-    # forwarder directly (resolvconf's own output would have no nameserver).
+    # With no DHCP there is no resolvconf feed; point /etc/resolv.conf at
+    # slirp's DNS forwarder directly.
     networking.resolvconf.enable = false;
     environment.etc."resolv.conf".text = ''
       nameserver ${slirpDns}
@@ -608,16 +546,14 @@ in
       };
     };
 
-    # Stage-2 trims from the boot timing report (failing units that cost
-    # boot time without contributing anything to the appliance):
-    #   * systemd-remount-fs: tries to remount / (an overlayfs) with the
-    #     fstab options — fsconfig/reconfigure is not permitted on overlayfs,
-    #     the unit fails. The root is already mounted with its options by the
-    #     initrd overlay assembly; nothing to remount. Suppress the unit.
-    #   * networking.firewall: the NixOS default-enabled firewall unit fails
-    #     because iptables is absent from the appliance closure (and there is
-    #     no inbound path to protect: the guest has no listening services on
-    #     the slirp NIC; the runner is an outbound client). Disable it.
+    # Failing units that would otherwise run in this appliance:
+    #   * systemd-remount-fs: tries to remount / (an overlayfs) with fstab
+    #     options — fsconfig/reconfigure is not permitted on overlayfs. The
+    #     root is already mounted with its options by the initrd assembly.
+    #   * networking.firewall: the firewall unit fails because iptables is
+    #     absent from the closure (and there is no inbound path to protect:
+    #     the guest has no listening services on the slirp NIC; the runner is
+    #     an outbound client).
     networking.firewall.enable = false;
     systemd.suppressedSystemUnits = [ "systemd-remount-fs.service" ];
     # Belt-and-braces: the systemd.services attr is always defined by the
@@ -631,11 +567,10 @@ in
     # Graceful shutdown from the host via qemu-guest-agent.
     services.qemuGuest.enable = true;
 
-    # Persist the journal to the overlay's upper disk (nix-upper): with the
-    # WORKSTREAM C layout / is an overlay whose upperdir is the fresh ext4
-    # upper, so /var/log/journal does NOT pre-exist and journald's default
-    # Storage=auto would stay volatile for the whole boot. Persisting is
-    # what the e2e harness's offline journal decode reads back.
+    # Persist the journal to the overlay's upper disk: / is an overlay whose
+    # upperdir is the fresh ext4 upper, so /var/log/journal does not
+    # pre-exist and journald's default Storage=auto would stay volatile for
+    # the whole boot.
     services.journald.settings.Journal.Storage = "persistent";
 
     # Jobs build with the project's flakes; dependencies come from the
@@ -647,10 +582,9 @@ in
 
     # No nix daemon: builds/substitutions happen inside the invoking process
     # (the runner unit / job environment), which is what makes the per-job
-    # NIX_CONF_DIR + post-build-hook design above work — the hook runs in the
-    # job's own process env (so GITHUB_EVENT_NAME is visible and unsettable
-    # only by the job itself) instead of under a shared daemon. Option exists
-    # in this pin (nixos/modules/services/system/nix-daemon.nix).
+    # NIX_CONF_DIR + post-build-hook design work — the hook runs in the job's
+    # own process env (GITHUB_EVENT_NAME visible, unsettable only by the job)
+    # instead of under a shared daemon.
     nix.daemon.enable = false;
 
     environment.systemPackages =
@@ -681,28 +615,24 @@ in
 
       # ExecStartPre, in order (each exactly once):
       #  1. the nested-kvm status marker (pure sysfs reads, tolerant per
-      #     field, no sleeps) — observability for the remaining nested-KVM
-      #     live gate (docs/PLAN.md §7); e2e asserts this line's PRESENCE
-      #     in the decoded guest journal, values not asserted.
+      #     field, no sleeps) — observability for the nested-KVM live gate.
       #  2. the network wait: a default-route check before one-job's Declare
-      #     (with static networking fegies-net-setup has already assigned
-      #     the address/route, so this normally returns immediately; it
-      #     guards against ordering races. A failing Pre fails the unit → its
-      #     ExecStopPost powers the slot off, exactly like every other
-      #     fail-fast path).
+      #     (fegies-net-setup assigns the address/route; this guards against
+      #     ordering races. A failing Pre fails the unit → its ExecStopPost
+      #     powers the slot off).
       serviceConfig.ExecStartPre = [
         (toString nestedKvmStatusScript)
         (toString waitForRoute)
       ];
 
-      # The unit (and thereby every job process, host backend included) runs
-      # with the boot-rendered nix.conf as its DEFAULT — substituters, trust
-      # keys and the post-build push hook come from the seed. This is a
-      # noisy-neighbour default, NOT an enforced boundary: without a nix
-      # daemon the job runs as the same root user and can rewrite the file,
-      # override trust settings or unset env (see the push-hook header). The
-      # blast radius is contained by the repo-scoped attic token and the
-      # loopback-only caches (docs/PLAN.md §4), not by in-VM enforcement.
+      # The unit (and every job process, host backend included) runs with the
+      # boot-rendered nix.conf as its DEFAULT — substituters, trust keys and
+      # the post-build push hook come from the seed. This is a default, NOT
+      # an enforced boundary: without a nix daemon the job runs as the same
+      # root user and can rewrite the file, override trust settings or unset
+      # env (see docs/THREAT-MODEL.md). The blast radius is contained by the
+      # repo-scoped attic token and the loopback-only caches, not by in-VM
+      # enforcement.
       environment.NIX_CONF_DIR = "/run/fegies-ci/nix-conf";
 
       # Tools the ExecStart/hook shell out to (findutils: xargs in the push
@@ -743,8 +673,7 @@ in
           CACHE_URL="$(jq -r .cache_url ${seed})"
           # Optional job handle (Forgejo 15+ job attempt): when present the
           # runner asks for THAT specific job attempt (FetchSingleTask via
-          # `one-job --handle`); absent/empty ⇒ legacy --wait behavior
-          # (backward compatible with e2e/tests).
+          # `one-job --handle`); absent/empty ⇒ legacy --wait behavior.
           HANDLE="$(jq -r '.handle // empty' ${seed})"
           echo "fegies-ci: seed handle=$HANDLE" >&2
           ATTIC_URL="$(jq -r '.nix_cache_url // empty' ${seed})"

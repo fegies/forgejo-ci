@@ -899,12 +899,11 @@ switching to offline nix-upper decode after shutdown"
       e2e_fail "guest journal shows DHCP/dhcpcd activity — the guest must use static slirp networking only"
     fi
   }
-  # Nested-KVM observability (docs/PLAN.md §7): the runner unit's
+  # Nested-KVM observability: the runner unit's
   # ExecStartPre emits exactly one stable-format status line per boot —
   #   fegies-ci: nested-kvm status: dev-kvm=<present|missing> kvm-intel-nested=<value|absent> kvm-amd-nested=<value|absent>
   # Presence in the decoded guest journal is the contract; the VALUES are
-  # hardware-dependent (AMD dev box should read kvm-amd-nested=<1>) and are
-  # deliberately NOT asserted here. Skipped only when the journal could not
+  # hardware-dependent and are deliberately NOT asserted here. Skipped only when the journal could not
   # be read at all (already tolerated upstream: the poll markers carry the
   # proof of guest liveness in that case).
   assert_nested_kvm_status_marker() {
@@ -973,9 +972,9 @@ switching to offline nix-upper decode after shutdown"
 
   # systemd-side traces (unit stop + shutdown target) reach the guest
   # journal deterministically but can stay below the console rate limiter;
-  # the console is the fast path, the NIX-UPPER journal the authority: with
-  # the WORKSTREAM C layout / is an overlay whose upperdir lives on the
-  # nix-upper ext4 disk — /var/log/journal sits in its upper tree.
+  # the console is the fast path, the NIX-UPPER journal the authority: / is
+  # an overlay whose upperdir lives on the nix-upper ext4 disk, so
+  # /var/log/journal sits in its upper tree.
   console_traces="$(grep -hciE "Reached target Shutdown|Reached target Power-Off|Powering off|Stopping Session" "$serial" 2>/dev/null || true)"
   console_traces="${console_traces:-0}"
   console_stopped="$(grep -hc "Stopped Fegies CI ephemeral Forgejo runner" "$serial" 2>/dev/null || true)"
