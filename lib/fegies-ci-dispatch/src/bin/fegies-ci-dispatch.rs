@@ -271,19 +271,31 @@ fn self_host_info(uptime_secs: Option<u64>, mem_avail_mib: Option<u64>) -> HostI
 // D-Bus UnitRemoved watcher (async zbus task → tokio mpsc; non-fatal)
 // ---------------------------------------------------------------------------
 
-/// Connect to the system bus once at startup. `None` when the bus is
-/// unavailable: the dispatcher then runs poll-only and manager calls fail
-/// gracefully (unit listing `None` → unit-dependent sweeps skipped).
+/// Try to connect to the system bus. `None` when the bus is unavailable: the
+/// dispatcher then runs poll-only and manager calls fail gracefully (unit
+/// listing `None` → unit-dependent sweeps skipped), retrying on later ticks
+/// so a boot race (bus not up yet at startup) does not leave it poll-only
+/// forever.
 async fn connect_system_bus() -> Option<zbus::Connection> {
     match zbus::Connection::system().await {
         Ok(c) => Some(c),
         Err(e) => {
             eprintln!(
-                "fegies-ci: dispatch: warning: cannot connect to the system bus ({e:#}); continuing poll-only (systemd manager calls unavailable)"
+                "fegies-ci: dispatch: warning: cannot connect to the system bus ({e:#}); continuing poll-only (will retry)"
             );
             None
         }
     }
+}
+
+/// Bounded lifetime of a `recently_started` entry (seconds): a unit whose
+/// StartUnit succeeded but that systemd never lists must not keep ownership
+/// forever (it would block the orphan-runner and job-dir sweeps). Derived
+/// from the configured claim timeout and disk grace so a slow-booting unit is
+/// never swept before a claim would time out.
+fn recently_started_ttl_secs(cfg: &DispatchConfig) -> u64 {
+    cfg.claim_timeout_secs
+        .max(cfg.disk_grace_secs.saturating_mul(2))
 }
 
 /// Spawn the watcher on the current-thread tokio runtime, sharing the
@@ -344,22 +356,29 @@ async fn dbus_watcher(conn: &zbus::Connection, tx: tokio::sync::mpsc::Sender<Str
 struct Dispatch {
     cfg: DispatchConfig,
     /// Shared system bus connection (watcher + systemd manager calls); `None`
-    /// when the bus was unavailable at startup (poll-only, manager calls fail).
+    /// when the bus was unavailable at startup (poll-only, manager calls fail;
+    /// retried on each reconcile tick).
     dbus: Option<zbus::Connection>,
+    /// Sender to the D-Bus `UnitRemoved` watcher; the watcher is spawned once
+    /// a connection is obtained (at startup or on a later retry).
+    watcher_tx: tokio::sync::mpsc::Sender<String>,
+    watcher_spawned: bool,
     http: reqwest::Client,
     token: String,
     repo_map: HashMap<i64, String>,
     repo_map_tracker: RepoMapTracker,
-    /// Launches THIS process attempted per handle.
-    launches: HashMap<String, u32>,
+    /// Launches THIS process attempted per (repo, handle).
+    launches: HashMap<LaunchKey, u32>,
     last_orphan_sweep: Option<Instant>,
     start: Instant,
     /// Rate-limited log timestamps (seconds since `start`) per message key.
     last_log: HashMap<String, u64>,
-    /// Instances this process started; treated as unit-owned until systemd
-    /// lists them (removed once a successful listing includes them).
-    recently_started: HashSet<String>,
-    /// Instances seen in the previous tick's listing.
+    /// Instances this process started, with the monotonic second at which they
+    /// were started. Treated as unit-owned until systemd lists them or the
+    /// entry expires (`prune_recently_started`).
+    recently_started: HashMap<String, u64>,
+    /// Instances that were live in the previous tick's listing (one-tick
+    /// grace for list churn).
     prev_instances: Vec<String>,
     /// Fallback stale-claim clock: instance → first-seen monotonic seconds.
     first_seen: HashMap<String, u64>,
@@ -405,6 +424,34 @@ impl Dispatch {
     }
 
     async fn reconcile(&mut self, _tick: u64) {
+        // Boot race: the system bus may not have been up at startup. Retry
+        // the connection on every tick until it succeeds, then spawn the
+        // UnitRemoved watcher once.
+        if self.dbus.is_none() {
+            match zbus::Connection::system().await {
+                Ok(conn) => {
+                    eprintln!("fegies-ci: dispatch: connected to the system bus");
+                    self.dbus = Some(conn);
+                    self.last_log.remove("dbus-connect");
+                }
+                Err(e) => {
+                    self.log_rate_limited(
+                        "dbus-connect",
+                        60,
+                        format!(
+                            "warning: cannot connect to the system bus ({e:#}); continuing poll-only"
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(conn) = &self.dbus {
+            if !self.watcher_spawned {
+                self.watcher_spawned = true;
+                spawn_dbus_watcher(conn.clone(), self.watcher_tx.clone());
+            }
+        }
+
         let units = match list_pool_units(&self.dbus).await {
             Ok((u, warning)) => {
                 if let Some(msg) = warning {
@@ -443,10 +490,11 @@ impl Dispatch {
             .should_refresh(!unknown.is_empty(), DEFAULT_REPO_MAP_INTERVAL_TICKS)
         {
             match fetch_repo_map(&self.http, &self.cfg, &self.token).await {
-                Ok(m) => {
-                    // MERGE into the existing map; never replace it wholesale
-                    // with a possibly-partial page.
-                    merge_repo_map(&mut self.repo_map, &m);
+                Ok(fetched) => {
+                    // A COMPLETE fetch replaces the map wholesale (renamed or
+                    // deleted repos do not linger); an incomplete (page-capped)
+                    // fetch is only merged into the existing map.
+                    apply_repo_map_fetch(&mut self.repo_map, &fetched);
                     self.repo_map_tracker.record_refresh(true);
                 }
                 Err(e) => {
@@ -498,6 +546,11 @@ impl Dispatch {
             Vec::new()
         });
 
+        let ttl = recently_started_ttl_secs(&self.cfg);
+        // Prune expired "just started" entries before planning so a unit
+        // systemd never lists cannot own its runner/job dir forever.
+        let now_mono = self.now_mono_secs();
+        let recently_started = prune_recently_started(&mut self.recently_started, now_mono, ttl);
         let state = TickState {
             units,
             jobs,
@@ -509,7 +562,7 @@ impl Dispatch {
                 .last_orphan_sweep
                 .map(|t| now_secs.saturating_sub(t.elapsed().as_secs())),
             now_secs,
-            recently_started: self.recently_started.iter().cloned().collect(),
+            recently_started,
             prev_instances: self.prev_instances.clone(),
             first_seen_secs: self.first_seen.clone(),
         };
@@ -518,13 +571,15 @@ impl Dispatch {
 
         // Update per-tick bookkeeping. A valid listing that includes an
         // instance means systemd now tracks it, so it no longer needs the
-        // "just started" protection (if it is still listed, ownership holds
-        // through the unit list itself).
+        // "just started" protection (if it is still listed AND still live,
+        // ownership holds through the unit list itself). Only LIVE units are
+        // carried into `prev_instances` (one-tick list-churn grace): a
+        // `failed`/`inactive` unit must not keep protecting its runner/job dir.
         if state.units.is_some() {
             let seen: HashSet<&str> = outcome.instances_seen.iter().map(String::as_str).collect();
-            self.recently_started.retain(|i| !seen.contains(i.as_str()));
+            self.recently_started.retain(|i, _| !seen.contains(i.as_str()));
         }
-        self.prev_instances = outcome.instances_seen.clone();
+        self.prev_instances = outcome.live_instances.clone();
         if state.units.is_some() {
             self.first_seen = outcome.next_first_seen.clone();
         }
@@ -582,7 +637,10 @@ impl Dispatch {
                 // Count launch attempts even in dry-run so tests can observe caps.
                 if let Action::StartUnit { instance } = &action {
                     if let Ok(inst) = Instance::parse(instance) {
-                        *self.launches.entry(inst.handle.clone()).or_insert(0) += 1;
+                        *self
+                            .launches
+                            .entry((inst.repo.clone(), inst.handle.clone()))
+                            .or_insert(0) += 1;
                     }
                 }
                 continue;
@@ -591,7 +649,10 @@ impl Dispatch {
                 Action::StartUnit { instance } => match Instance::parse(&instance) {
                     Ok(inst) => {
                         // Count the attempt before doing anything, even on failure.
-                        *self.launches.entry(inst.handle.clone()).or_insert(0) += 1;
+                        *self
+                            .launches
+                            .entry((inst.repo.clone(), inst.handle.clone()))
+                            .or_insert(0) += 1;
                         match write_job_dir(&self.cfg.statedir, &self.cfg, &inst) {
                             Ok(_) => {
                                 let unit = format!("{POOL_UNIT_PREFIX}{instance}.service");
@@ -678,8 +739,9 @@ impl Dispatch {
                 }
             }
         }
+        let now_mono = self.now_mono_secs();
         for instance in started_instances {
-            self.recently_started.insert(instance);
+            self.recently_started.insert(instance, now_mono);
         }
         if sweep_due && !runners_err {
             // Sweep completed; back off for the interval. (On error, leave the
@@ -723,13 +785,18 @@ async fn run() -> Result<()> {
 
     let dbus = connect_system_bus().await;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-    if let Some(conn) = &dbus {
-        spawn_dbus_watcher(conn.clone(), tx);
-    }
+    let watcher_spawned = if let Some(conn) = &dbus {
+        spawn_dbus_watcher(conn.clone(), tx.clone());
+        true
+    } else {
+        false
+    };
 
     let mut d = Dispatch {
         cfg,
         dbus,
+        watcher_tx: tx,
+        watcher_spawned,
         http,
         token,
         repo_map: HashMap::new(),
@@ -738,7 +805,7 @@ async fn run() -> Result<()> {
         last_orphan_sweep: None,
         start: Instant::now(),
         last_log: HashMap::new(),
-        recently_started: HashSet::new(),
+        recently_started: HashMap::new(),
         prev_instances: Vec::new(),
         first_seen: HashMap::new(),
         runner_seen: HashMap::new(),

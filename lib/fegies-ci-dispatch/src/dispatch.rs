@@ -175,6 +175,20 @@ impl DispatchConfigFile {
         if self.min_free_mib == 0 {
             bail!("minFreeMiB must be >= 1 (0 would disable the meminfo-unavailable admission block)");
         }
+        // A normal launch's job dir is created before StartUnit; the orphan
+        // runner sweep treats a job dir older than diskGraceSecs with no owned
+        // unit as positively dead. If diskGraceSecs were <= claimTimeoutSecs,
+        // a runner that is still registering/booting (unit live, claim wait
+        // not yet timed out) could look like a dead-dir orphan and be deleted
+        // mid-claim. Keep the orphan disk grace strictly longer than the claim
+        // timeout.
+        if self.disk_grace_secs <= self.claim_timeout_secs {
+            bail!(
+                "diskGraceSecs ({}) must be greater than claimTimeoutSecs ({})",
+                self.disk_grace_secs,
+                self.claim_timeout_secs
+            );
+        }
         let total_slots: u32 = self.repos.iter().map(|r| r.slots).sum();
         let max_concurrent = match self.max_concurrent {
             Some(0) => bail!("maxConcurrent must be >= 1 when set"),
@@ -465,6 +479,17 @@ impl UnitInfo {
             "active" | "activating" | "deactivating" | "reloading"
         )
     }
+
+    /// Whether a listed unit still owns (protects) its runner and job dir.
+    /// Only live states do; `failed` / `inactive` units are terminal: they
+    /// hold no slot and their job is gone, so they must NOT protect their
+    /// runner/job dir forever (orphans would never be swept after real
+    /// launches fail). `not-found` rows are not represented as `UnitInfo`s
+    /// (see `pool_units_from_rows`), and a transient `not-found`/`activating`
+    /// row maps to `activating` — live, so ownership holds for that tick.
+    pub fn owns_instance(&self) -> bool {
+        self.is_live()
+    }
 }
 
 /// Unit-name prefix of a per-job pool instance (`fegies-ci-pool@<instance>.service`).
@@ -651,8 +676,13 @@ pub struct PlanOutcome {
     /// First-seen fallback clock to retain for the next tick (instances that
     /// are no longer waiting units are dropped).
     pub next_first_seen: HashMap<String, u64>,
-    /// Unit instances seen in this tick's listing (fed into `prev_instances`).
+    /// Unit instances seen in this tick's listing.
     pub instances_seen: Vec<String>,
+    /// Instances that were LIVE in this tick's listing (fed into
+    /// `prev_instances` for the one-tick list-churn grace). Terminal units
+    /// (`failed`, `inactive`) are excluded so they never keep owning a runner
+    /// or job dir.
+    pub live_instances: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,10 +701,15 @@ pub enum CapReason {
     RepoNotConfigured,
 }
 
-/// Pure per-tick decision table. Mutates `launches` (in-memory per-handle
-/// attempt counter for THIS process; entries for vanished handles are dropped)
-/// and `seen_once` (runner ids seen in an earlier sweep, reset per process
-/// by the caller passing a fresh map when it restarts).
+/// Key of the per-handle launch retry counter: `(repo, handle)`. Two repos
+/// emitting the same handle do not share a retry budget.
+pub type LaunchKey = (String, String);
+
+/// Pure per-tick decision table. Mutates `launches` (in-memory per-(repo,
+/// handle) attempt counter for THIS process; entries whose (repo, handle) has
+/// no waiting/running job row and no unit are dropped) and `seen_once`
+/// (runner ids seen in an earlier sweep, reset per process by the caller
+/// passing a fresh map when it restarts).
 ///
 /// `seen_once`: runner id → number of sweeps it has been seen in (count of
 /// sweeps, starting at 1 on the first sweep that lists it). The caller keeps
@@ -687,7 +722,7 @@ pub enum CapReason {
 pub fn plan(
     cfg: &DispatchConfig,
     st: &TickState,
-    launches: &mut HashMap<String, u32>,
+    launches: &mut HashMap<LaunchKey, u32>,
     seen_once: &mut HashMap<String, u32>,
 ) -> PlanOutcome {
     let mut out = PlanOutcome::default();
@@ -707,17 +742,29 @@ pub fn plan(
     let units_ok = st.units.is_some();
     let units: Vec<UnitInfo> = st.units.clone().unwrap_or_default();
     out.instances_seen = units.iter().map(|u| u.instance.clone()).collect();
+    out.live_instances = units
+        .iter()
+        .filter(|u| u.is_live())
+        .map(|u| u.instance.clone())
+        .collect();
 
-    // Every listed unit instance (ANY state: active, activating, deactivating,
-    // failed, inactive, ...) owns its instance name. Ownership is by name,
-    // not liveness, so a unit that is merely listed (e.g. still stopping, or
-    // a freshly started unit that has not yet become active) protects its
-    // runner and job dir.
+    // A listed unit owns its instance name only while it is live (active,
+    // activating, deactivating, reloading). `failed`/`inactive` units are
+    // terminal: they hold no slot and their job is gone, so they must not
+    // protect their runner and job dir forever (otherwise orphans are never
+    // swept after real launches fail). `not-found` rows are systemd's
+    // transient listings and are not represented here (`pool_units_from_rows`
+    // drops non-loaded/not-found rows; the `activating` ones are live).
     //
     // Also protected: instances this process started but systemd has not yet
-    // listed, and instances seen in the previous tick's listing (one-tick
-    // grace for list churn). Never sweep on a failed unit listing.
-    let mut owned_instances: HashSet<String> = units.iter().map(|u| u.instance.clone()).collect();
+    // listed (TTL-bounded), and instances that were live in the previous
+    // tick's listing (one-tick grace for list churn). Never sweep on a failed
+    // unit listing.
+    let mut owned_instances: HashSet<String> = units
+        .iter()
+        .filter(|u| u.owns_instance())
+        .map(|u| u.instance.clone())
+        .collect();
     if units_ok {
         owned_instances.extend(st.prev_instances.iter().cloned());
     }
@@ -821,7 +868,7 @@ pub fn plan(
     // Admission per candidate (in input order).
     let repo_slots: HashMap<&str, u32> =
         cfg.repos.iter().map(|r| (r.name.as_str(), r.slots)).collect();
-    let mut admitted: HashSet<String> = HashSet::new();
+    let mut admitted: HashSet<(String, String)> = HashSet::new();
     let mut used_total = live_total;
     let mut used_repo = in_flight;
     for c in &candidates {
@@ -830,7 +877,9 @@ pub fn plan(
         if live_set.contains(&(c.repo.clone(), c.handle.clone())) {
             continue;
         }
-        if admitted.contains(&c.handle) || out.vanished_handles.contains(&c.handle) {
+        if admitted.contains(&(c.repo.clone(), c.handle.clone()))
+            || out.vanished_handles.contains(&c.handle)
+        {
             continue;
         }
         if stopping_instances.contains(&format!("{}.{}", c.repo, c.handle)) {
@@ -844,7 +893,10 @@ pub fn plan(
             });
             continue;
         };
-        let attempts = launches.get(&c.handle).copied().unwrap_or(0);
+        let attempts = launches
+            .get(&(c.repo.clone(), c.handle.clone()))
+            .copied()
+            .unwrap_or(0);
         if attempts >= cfg.max_launches_per_handle {
             out.cap_skips.push(CapSkip {
                 handle: c.handle.clone(),
@@ -881,7 +933,7 @@ pub fn plan(
         if Instance::parse(&instance).is_err() {
             continue;
         }
-        admitted.insert(c.handle.clone());
+        admitted.insert((c.repo.clone(), c.handle.clone()));
         used_total += 1;
         *used_repo.entry(c.repo.clone()).or_insert(0) += 1;
         push(0, Action::StartUnit { instance });
@@ -907,20 +959,29 @@ pub fn plan(
             .filter(|d| d.age_secs > cfg.disk_grace_secs)
             .filter_map(|d| d.runner_id.as_deref())
             .collect();
-        // Runner names whose handle belongs to a waiting/running job, or to an
-        // owned instance (listed in any state, just started, or seen last
-        // tick). A runner for a handle that is waiting/running or has an
-        // owned instance is never touched.
-        let owned_handles: HashSet<String> = owned_instances
-            .iter()
-            .filter_map(|i| Instance::parse(i).ok().map(|inst| inst.handle))
-            .collect();
-        let protected_handles: HashSet<&str> = waiting_handles
-            .iter()
-            .chain(running_handles.iter())
-            .map(String::as_str)
-            .chain(owned_handles.iter().map(String::as_str))
-            .collect();
+        // Exact expected runner names of known (repo, handle) pairs: waiting or
+        // running jobs (repo from the repo map; rows with an unknown repo_id
+        // cannot be mapped to a runner name and are skipped), and owned
+        // instances (repo from the instance). A runner is protected only when
+        // its name is EXACTLY `fegies-ci-<repo>-<handle>` for one of these
+        // pairs — a suffix match from another repo does not protect a handle.
+        let mut protected_names: HashSet<String> = HashSet::new();
+        for row in &st.jobs {
+            if row.status != "waiting" && row.status != "running" {
+                continue;
+            }
+            if row.handle.is_empty() {
+                continue;
+            }
+            if let Some(repo) = st.repo_map.get(&row.repo_id) {
+                protected_names.insert(expected_runner_name(repo, &row.handle));
+            }
+        }
+        for inst in &owned_instances {
+            if let Ok(parsed) = Instance::parse(inst) {
+                protected_names.insert(expected_runner_name(&parsed.repo, &parsed.handle));
+            }
+        }
 
         for r in &st.runners {
             if !r.name.starts_with(RUNNER_NAME_PREFIX) || !r.ephemeral {
@@ -928,14 +989,12 @@ pub fn plan(
             }
             let Some(id) = r.id_string() else { continue };
             // Ownership checks: owned by a listed/just-started unit's job dir,
-            // or its name belongs to a waiting handle / listed unit handle.
+            // or its name is exactly the expected runner name of a waiting/
+            // running job or an owned instance.
             if owned_ids.contains(id.as_str()) {
                 continue;
             }
-            if protected_handles
-                .iter()
-                .any(|h| runner_name_contains_handle(&r.name, h))
-            {
+            if protected_names.contains(&r.name) {
                 continue;
             }
             // Unprotected ephemeral pool runner: tracked for the seen-twice
@@ -992,36 +1051,59 @@ pub fn plan(
         }
     }
 
-    // Launch record cleanup: drop handles with no job row and no unit.
-    launches.retain(|h, _| {
-        waiting_handles.contains(h)
-            || running_handles.contains(h)
-            || units.iter().any(|u| &u.handle == h)
-    });
+    // Launch record cleanup: drop (repo, handle) keys with no waiting/running
+    // job row and no unit, so a vanished handle's retry count resets.
+    let mut live_keys: HashSet<(String, String)> = HashSet::new();
+    for row in &st.jobs {
+        if row.status != "waiting" && row.status != "running" {
+            continue;
+        }
+        if row.handle.is_empty() {
+            continue;
+        }
+        if let Some(repo) = st.repo_map.get(&row.repo_id) {
+            live_keys.insert((repo.clone(), row.handle.clone()));
+        }
+    }
+    for u in &units {
+        live_keys.insert((u.repo.clone(), u.handle.clone()));
+    }
+    launches.retain(|k, _| live_keys.contains(k));
 
     todos.sort_by_key(|(p, id, _)| (*p, *id));
     out.actions = todos.into_iter().map(|(_, _, a)| a).collect();
     out
 }
 
-/// `runner_name` belongs to `handle` when it ends with `<handle>` preceded by
-/// the `fegies-ci-` prefix or a `-` (repo names may contain dashes, so the
-/// split is not relied on). Never matches a bare handle (a runner name always
-/// carries the `fegies-ci-` prefix).
-pub fn runner_name_contains_handle(runner_name: &str, handle: &str) -> bool {
-    if handle.is_empty() {
-        return false;
-    }
-    match runner_name.strip_suffix(handle) {
-        Some(prefix) => prefix == RUNNER_NAME_PREFIX || prefix.ends_with('-'),
-        None => false,
-    }
+/// Exact runner name expected for a (repo, handle) pair, as rendered into
+/// `job.json` by `render_job_config`: `fegies-ci-<repo>-<handle>`.
+pub fn expected_runner_name(repo: &str, handle: &str) -> String {
+    format!("{RUNNER_NAME_PREFIX}{repo}-{handle}")
+}
+
+/// `runner_name` is the expected runner name for `(repo, handle)` (exact
+/// match, never a suffix match). An empty handle never matches.
+pub fn runner_name_matches(runner_name: &str, repo: &str, handle: &str) -> bool {
+    !handle.is_empty() && runner_name == expected_runner_name(repo, handle)
+}
+
+/// Expire entries from the `recently_started` map (instance → monotonic
+/// seconds when the dispatcher successfully started it) that are older than
+/// `ttl_secs`. Returns the still-fresh instances (sorted for stable
+/// `TickState.recently_started`). A start whose unit systemd never lists
+/// keeps ownership only for this bounded lifetime, after which the orphan and
+/// job-dir sweeps can reclaim it.
+pub fn prune_recently_started(map: &mut HashMap<String, u64>, now: u64, ttl_secs: u64) -> Vec<String> {
+    map.retain(|_, started| now.saturating_sub(*started) <= ttl_secs);
+    let mut fresh: Vec<String> = map.keys().cloned().collect();
+    fresh.sort();
+    fresh
 }
 
 /// Bookkeeping for periodic repo map refresh (and unknown-id refresh).
 #[derive(Debug, Default)]
 pub struct RepoMapTracker {
-    ticks_since_refresh: u32,
+    ticks_since_refresh: Option<u32>,
     failures: u32,
 }
 
@@ -1031,17 +1113,22 @@ impl RepoMapTracker {
     /// refresh keeps failing, so a broken endpoint is not hammered every
     /// tick). Returns whether to refresh this tick.
     pub fn should_refresh(&mut self, has_unknown: bool, period: u32) -> bool {
-        // First tick: `ticks_since_refresh` starts at 0.
-        let due = self.ticks_since_refresh == 0
-            || (period > 0 && self.ticks_since_refresh >= period);
+        // `ticks_since_refresh` is the number of ticks since the last refresh
+        // attempt; `None` before the first call. A refresh resets it to 0, so
+        // the next periodic refresh is due when `period` ticks have elapsed
+        // since the previous refresh.
+        let due = match self.ticks_since_refresh {
+            None => true,
+            Some(t) => period > 0 && t >= period,
+        };
         // While failing, an unknown id only re-triggers once the regular
         // period is due again.
         let unknown_due = has_unknown && self.failures == 0;
         if due || unknown_due {
-            self.ticks_since_refresh = 1;
+            self.ticks_since_refresh = Some(0);
             true
         } else {
-            self.ticks_since_refresh = self.ticks_since_refresh.saturating_add(1);
+            self.ticks_since_refresh = Some(self.ticks_since_refresh.unwrap_or(0).saturating_add(1));
             false
         }
     }
@@ -1176,15 +1263,26 @@ pub async fn fetch_jobs(
     parse_jobs_response(&body).with_context(|| format!("GET {url}: bad body: {}", truncate_body(&body, 300)))
 }
 
+/// Result of a repo-map fetch. `complete` is false when the fetch stopped at
+/// the `MAX_PAGES` pagination cap (the map is a prefix of the org's repos, so
+/// it must only be merged, never used to replace the map wholesale).
+#[derive(Debug, Clone)]
+pub struct RepoMapFetch {
+    pub map: HashMap<i64, String>,
+    pub complete: bool,
+}
+
 /// Fetch the full repo map (all pages). Terminates on a short/empty page, or
 /// when the ACCUMULATED number of entries reaches `X-Total-Count` (not
-/// `map.len()`, which undercounts duplicate ids across pages).
+/// `map.len()`, which undercounts duplicate ids across pages). Sets
+/// `complete = false` when the `MAX_PAGES` cap is reached first.
 pub async fn fetch_repo_map(
     http: &reqwest::Client,
     cfg: &DispatchConfig,
     token: &str,
-) -> Result<HashMap<i64, String>> {
+) -> Result<RepoMapFetch> {
     let mut map = HashMap::new();
+    let mut complete = true;
     const LIMIT: u64 = 50;
     const MAX_PAGES: u64 = 40;
     let mut page = 1u64;
@@ -1220,20 +1318,40 @@ pub async fn fetch_repo_map(
         }
         if page >= MAX_PAGES {
             eprintln!(
-                "fegies-ci: dispatch: warning: repo map pagination cap ({MAX_PAGES} pages) reached"
+                "fegies-ci: dispatch: warning: repo map pagination cap ({MAX_PAGES} pages) reached; repo map incomplete, merging into existing map"
             );
+            complete = false;
             break;
         }
         page += 1;
     }
-    Ok(map)
+    Ok(RepoMapFetch { map, complete })
 }
 
-/// Merge a freshly fetched repo map page into an existing map (never replace
-/// wholesale with a partial page).
+/// Replace the existing repo map wholesale with a COMPLETE fetch (so renamed
+/// repos take their new names and deleted repos disappear).
+pub fn replace_repo_map(existing: &mut HashMap<i64, String>, fetched: &HashMap<i64, String>) {
+    *existing = fetched.clone();
+}
+
+/// Merge an INCOMPLETE fetched repo map into an existing map (never replace
+/// wholesale with a possibly-partial page).
 pub fn merge_repo_map(existing: &mut HashMap<i64, String>, fetched: &HashMap<i64, String>) {
     for (id, name) in fetched {
         existing.insert(*id, name.clone());
+    }
+}
+
+/// Apply a repo-map fetch: a complete fetch replaces the map (drops renamed
+/// and deleted repos), an incomplete (page-capped) fetch only merges.
+pub fn apply_repo_map_fetch(
+    existing: &mut HashMap<i64, String>,
+    fetched: &RepoMapFetch,
+) {
+    if fetched.complete {
+        replace_repo_map(existing, &fetched.map);
+    } else {
+        merge_repo_map(existing, &fetched.map);
     }
 }
 
