@@ -16,9 +16,11 @@
 #                          with sed; atticd itself reads it as root via
 #                          systemd EnvironmentFile).
 #
-# Generation is GENERATE-MISSING only: an existing file is never overwritten
-# (and a non-empty existing file passes; an empty one fails loud so a
-# half-written operator file is not silently trusted). Rotation stays manual
+# Generation is GENERATE-MISSING only: an existing regular non-empty file is
+# never overwritten (an empty one, a symlink or a directory fails loud so a
+# half-written operator file is not silently trusted and a redirected path is
+# not trusted at all). Missing parent dirs are created 0700 root:root;
+# existing dirs are never chmod/chowned. Rotation stays manual
 # (delete the file → `systemctl restart fegies-ci-secrets-gen` → restart the
 # consumers).
 #
@@ -52,14 +54,30 @@ let
 
     log() { echo "fegies-ci-secrets: $*" >&2; }
 
-    # Ensure parent directories of an arbitrary configured path exist
-    # (stateDir itself for the defaults, 0700 root:root).
-    install -d -m 0700 -o root -g root "$state_dir"
-    install -d -m 0700 -o root -g root "$(dirname "$cache_secret")"
-    install -d -m 0700 -o root -g root "$(dirname "$attic_env")"
+    # Create a missing directory 0700 root:root; an EXISTING directory is
+    # left untouched (never chmod/chown an operator-chosen path such as
+    # /tmp). Fails if the path exists and is not a directory.
+    ensure_dir() {
+      if [ -e "$1" ] || [ -L "$1" ]; then
+        if [ ! -d "$1" ] || [ -L "$1" ]; then
+          echo "fegies-ci-secrets: ERROR: '$1' exists and is not a directory — refusing to continue" >&2
+          exit 1
+        fi
+      else
+        install -d -m 0700 -o root -g root "$1"
+      fi
+    }
+
+    ensure_dir "$state_dir"
+    ensure_dir "$(dirname "$cache_secret")"
+    ensure_dir "$(dirname "$attic_env")"
 
     # ── cache HMAC secret ───────────────────────────────────────────────
     if [ -e "$cache_secret" ] || [ -L "$cache_secret" ]; then
+      if [ -L "$cache_secret" ] || [ ! -f "$cache_secret" ]; then
+        echo "fegies-ci-secrets: ERROR: existing cache secret '$cache_secret' must be a regular file, not a symlink/directory" >&2
+        exit 1
+      fi
       if [ ! -s "$cache_secret" ]; then
         echo "fegies-ci-secrets: ERROR: existing cache secret '$cache_secret' is empty — remove it to regenerate" >&2
         exit 1
@@ -78,6 +96,10 @@ let
 
     # ── atticd RS256 env file ───────────────────────────────────────────
     if [ -e "$attic_env" ] || [ -L "$attic_env" ]; then
+      if [ -L "$attic_env" ] || [ ! -f "$attic_env" ]; then
+        echo "fegies-ci-secrets: ERROR: existing attic secret '$attic_env' must be a regular file, not a symlink/directory" >&2
+        exit 1
+      fi
       if [ ! -s "$attic_env" ]; then
         echo "fegies-ci-secrets: ERROR: existing attic secret '$attic_env' is empty — remove it to regenerate" >&2
         exit 1
@@ -216,7 +238,7 @@ in
       description = "Fegies CI host secret generation (cache HMAC + atticd RS256 if missing)";
       wantedBy = [ "multi-user.target" ];
       # Runs after local filesystems are mounted; consumer units below order
-      # after this oneshot and want it, so a failed generation blocks them.
+      # after this oneshot and require it, so a failed generation blocks them.
       after = [ "local-fs.target" ];
       before = [
         "fegies-ci-cache-server.service"
@@ -266,31 +288,33 @@ in
       };
     };
 
-    # Consumers: order + want the generator so a failed generation blocks
-    # them instead of racing an unwritten secret file. The generator is
-    # `before` them too, so the pair is symmetric and survives either module
-    # being enabled alone.
+    # Consumers: order + REQUIRE the generator so a failed generation blocks
+    # them instead of racing an unwritten secret file (`wants` is a weak
+    # dependency — systemd would start the consumer anyway once the failed
+    # generator job finishes; `requires` refuses to start it and propagates
+    # the failure). The generator is `before` them too, so the pair is
+    # symmetric and survives either module being enabled alone.
     systemd.services.fegies-ci-cache-server = mkIf (config.fegies.ci.cacheServer.enable or false) {
-      wants = [ "fegies-ci-secrets-gen.service" ];
+      requires = [ "fegies-ci-secrets-gen.service" ];
       after = [ "fegies-ci-secrets-gen.service" ];
     };
     systemd.services.fegies-ci-pool-dispatch = mkIf (config.fegies.ci.pool.enable or false) {
-      wants = [ "fegies-ci-secrets-gen.service" ];
+      requires = [ "fegies-ci-secrets-gen.service" ];
       after = [ "fegies-ci-secrets-gen.service" ];
     };
     systemd.services."fegies-ci-pool@" = mkIf (config.fegies.ci.pool.enable or false) {
-      wants = [ "fegies-ci-secrets-gen.service" ];
+      requires = [ "fegies-ci-secrets-gen.service" ];
       after = [ "fegies-ci-secrets-gen.service" ];
     };
     systemd.services.fegies-ci-attic-bootstrap = mkIf (config.fegies.ci.atticCache.enable or false) {
-      wants = [ "fegies-ci-secrets-gen.service" ];
+      requires = [ "fegies-ci-secrets-gen.service" ];
       after = [ "fegies-ci-secrets-gen.service" ];
     };
     # atticd is defined by the nixpkgs services.atticd module (pulled in by
     # modules/attic-cache.nix when atticCache.enable); setting the attr here
-    # merges with its definition (after/wants are list-merged).
+    # merges with its definition (after/requires are list-merged).
     systemd.services.atticd = lib.mkIf (config.services.atticd.enable or false) {
-      wants = [ "fegies-ci-secrets-gen.service" ];
+      requires = [ "fegies-ci-secrets-gen.service" ];
       after = [ "fegies-ci-secrets-gen.service" ];
     };
   };

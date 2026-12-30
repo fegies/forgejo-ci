@@ -60,11 +60,20 @@ let
   # contract: `atticd-atticadm make-token …`.
   admWrapper = pkgs.writeShellScriptBin "atticd-atticadm" ''
     set -eu
+    # Anything this wrapper or atticadm might create stays private.
+    umask 077
     # Caller-provided secret (bootstrap unit, tests) wins; else load it from
     # the attic environmentFile the way systemd's EnvironmentFile would:
-    # strip quotes/whitespace, keep the last assignment.
+    # strip an optional `export ` prefix, quotes and whitespace, keep the
+    # last assignment. Refuse a symlink or non-regular secret file — the
+    # secret is read directly by this wrapper (which runs as fegies-ci-pool
+    # inside slot units), not via systemd's root-side EnvironmentFile.
     if [ -z "''${ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64:-}" ]; then
-      secret="$(sed -n 's/^[[:space:]]*ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64[[:space:]]*=[[:space:]]*//p' '${cfg.secretFile}' | tail -n1 | tr -d '[:space:]"')"
+      if [ -L '${cfg.secretFile}' ] || [ ! -f '${cfg.secretFile}' ]; then
+        echo "fegies-ci-attic: secret file '${cfg.secretFile}' must be a regular file, not a symlink/directory" >&2
+        exit 1
+      fi
+      secret="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64[[:space:]]*=[[:space:]]*//p' '${cfg.secretFile}' | tail -n1 | tr -d '[:space:]"')"
       [ -n "$secret" ] || {
         echo "fegies-ci-attic: no ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64 in '${cfg.secretFile}'" >&2
         exit 1
@@ -258,6 +267,14 @@ in
         # we must NOT do is share the secret with more units than needed.
         assertion = cfg.retentionPeriod == null || cfg.repos != [ ];
         message = "fegies.ci.atticCache.retentionPeriod is set but fegies.ci.atticCache.repos is empty — no cache to apply it to.";
+      }
+      {
+        # Repo names are passed to the bootstrap as a space-separated list
+        # (FEGIES_ATTIC_REPOS, looped over unquoted by the shell) and used as
+        # attic cache names — restrict them to the same charset pool.nix
+        # enforces so no name can split into extra words/flags.
+        assertion = lib.all (r: builtins.match "[a-zA-Z0-9_-]+" r != null) cfg.repos;
+        message = "fegies.ci.atticCache.repos contains a name outside [a-zA-Z0-9_-] (${lib.concatStringsSep ", " (lib.filter (r: builtins.match "[a-zA-Z0-9_-]+" r == null) cfg.repos)}).";
       }
     ];
 

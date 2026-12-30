@@ -255,7 +255,7 @@
         # consumer options to the generated paths under
         # /var/lib/fegies-ci-secrets, install the fegies-ci-secrets-gen
         # oneshot (root, generate-missing-only script with the openssl
-        # commands, before the consumers), and order/want every consumer
+        # commands, before the consumers), and order/require every consumer
         # after it. Also proves the secrets-gen unit is absent with secrets
         # disabled (testHost).
         secrets-wiring =
@@ -288,7 +288,7 @@
             consumerAfter = map (u: {
               name = u;
               after = attrList (sc.systemd.services.${u}.after or [ ]);
-              wants = attrList (sc.systemd.services.${u}.wants or [ ]);
+              requires = attrList (sc.systemd.services.${u}.requires or [ ]);
             }) [ "fegies-ci-cache-server" "fegies-ci-pool-dispatch" "fegies-ci-pool@" "fegies-ci-attic-bootstrap" "atticd" ];
             # A user-set secretFile that differs from the generated path must
             # trip the module's assertions (secrets.enable says "the generated
@@ -389,13 +389,14 @@
             [ "$atticEnvFile" = "/var/lib/fegies-ci-secrets/atticd-env" ] \
               || { echo "FAIL: atticd environmentFile=$atticEnvFile" >&2; exit 1; }
 
-            # every consumer wants + orders after the generator
+            # every consumer requires + orders after the generator (requires,
+            # not wants: a failed generator must BLOCK the consumers)
             printf '%s\n' "$consumers" > consumers.json
             for u in fegies-ci-cache-server fegies-ci-pool-dispatch 'fegies-ci-pool@' fegies-ci-attic-bootstrap atticd; do
               grep -qF "\"name\":\"$u\"" consumers.json \
                 || { echo "FAIL: consumer $u missing from services" >&2; exit 1; }
-              jq -e --arg u "$u" '.[] | select(.name == $u) | (.after | contains("fegies-ci-secrets-gen.service")) and (.wants | contains("fegies-ci-secrets-gen.service"))' consumers.json >/dev/null \
-                || { echo "FAIL: consumer $u lacks wants/after fegies-ci-secrets-gen.service" >&2; exit 1; }
+              jq -e --arg u "$u" '.[] | select(.name == $u) | (.after | contains("fegies-ci-secrets-gen.service")) and (.requires | contains("fegies-ci-secrets-gen.service"))' consumers.json >/dev/null \
+                || { echo "FAIL: consumer $u lacks requires/after fegies-ci-secrets-gen.service" >&2; exit 1; }
             done
 
             # secrets disabled (testHost) ⇒ generator unit absent
