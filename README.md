@@ -3,18 +3,11 @@
 Forgejo Actions CI runner fleet for `gitea.fegies.me`: **one ephemeral runner
 VM per build job**, host-managed, with a controlled, repo-scoped build cache.
 
-- Design rationale and rollout plan: [`docs/PLAN.md`](docs/PLAN.md)
 - based on **stable nixpkgs** (`nixos-26.11`)
-- status (2026-12-30): on-demand pool (dispatcher + per-job VM instances via
-  the Rust launcher), `nix flake check` green (12 checks), 47 python unit tests
-  (46 green, 1 environmental skip) + Rust crate tests (46 dispatcher + 25
-  launcher, both green), and the e2e
-  harness **green** (`nix run .#e2e`, real KVM direct-kernel boot of the runner
-  image against a mock Forgejo incl. a dispatch leg — first poll ~6.6 s after
-  kernel start, ~77 s wall; was ~11.9 s before the boot-speed changes; see
-  docs/PLAN.md §7) — see
-  [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation);
-  remaining live gates + per-host pre-roll checklist:
+- Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md) — architecture, design
+  rationale, security model, verified status and remaining live gates
+- Threat model: [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md)
+- Per-host prerequisites, rotation and on-call runbook:
   [`docs/PRODUCTION.md`](docs/PRODUCTION.md)
 
 ## How it works
@@ -68,21 +61,12 @@ Each job VM registers an **ephemeral** Forgejo runner (`ephemeral: true`,
 `forgejo-runner one-job --handle <h>`), receives *exactly one* job, and is
 deleted server-side afterwards — the runner token is worthless after that.
 
-The accepted residual: the VM's fw_cfg seed (uuid, runner token, cache HMAC
-secret and — when attic is on — the 9 h per-repo attic push token) is readable
-by the guest for its whole lifetime, and jobs run as the same user as the
-in-VM runner. Blast radius is contained by construction: runners register
-**org-scoped**, the dispatcher launches an instance only for a waiting job row
-whose `repo_id` maps to a configured repo, and the job's attic token is
-pattern-scoped to **that repo's cache only**; the token's **9 h TTL** exceeds
-the 2h30m `RuntimeMaxSec`, all cache servers bind to **host loopback**, and
-the push hook's fork-PR guard is depth-of-defense only — so a malicious
-fork-PR can poison **only its own repo's** cache for ≤9 h, the same residual
-class as repo R trusting its own workflows. See the
-[security model](docs/PLAN.md#4-security-model) and the
-[production checklist](docs/PRODUCTION.md).
+The VM's fw_cfg seed (runner token, cache HMAC secret and — when attic is on —
+the 9 h repo-scoped attic push token) is readable by the job for the VM's
+whole lifetime; the security model, blast radius and accepted residuals are in
+[`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 
-## Verification status
+## Verification
 
 ```bash
 nix flake check        # 12 checks: host-config-wiring, secrets-wiring, pool-default-image,
@@ -90,22 +74,15 @@ nix flake check        # 12 checks: host-config-wiring, secrets-wiring, pool-def
                        # ci-vm-stage2-kernel-free, ci-vm-nested-kvm-guest, nested-kvm-host-wiring,
                        # atticd-roundtrip, nix-mirror-nginx-t, nix-mirror-runtime
 nix develop -c python3 -m unittest discover -s tests -v  # 47 tests: 46 green, 1 environmental skip (atticd round-trip, opt-in)
-nix develop -c bash -c 'cd lib/fegies-ci-dispatch && cargo test --offline'  # Rust: 46 dispatcher + 25 launcher tests, all green (cargo/rustc in devShell)
+nix develop -c bash -c 'cd lib/fegies-ci-dispatch && cargo test --offline'  # Rust: 46 dispatcher + 25 launcher tests
 nix run .#e2e          # e2e harness — real KVM direct-kernel boot + dispatch leg (expects /dev/kvm)
 ```
-
-The pool slot template `fegies-ci-pool@` carries the same hardened
-`serviceConfig` family as the dispatcher (`ProtectKernel*`,
-`ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictSUIDSGID`,
-`LockPersonality`, `RestrictRealtime`, `MemoryDenyWriteExecute`,
-`NoNewPrivileges`, `CapabilityBoundingSet=""`, `UMask=0077`; `PrivateUsers`,
-`PrivateDevices`, syscall filters off — see `docs/PRODUCTION.md §2`).
 
 `tests/` mocks the Forgejo v15.0.12 Actions API (runners, org jobs list, org
 repos) and exercises the mock contracts, the push hook, the nested-KVM check
 and the nginx mirror contract; the Rust crate tests cover the dispatcher and
-launcher contracts. What is verified vs. what still gates
-production use: [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation).
+launcher contracts. What is verified vs. what still gates production use:
+[`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation).
 
 ## Using the flake
 
@@ -124,16 +101,16 @@ production use: [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementa
         fegies-ci.nixosModules.default
         ({ config, ... }: {
           fegies.ci = {
-            # Host-generated secrets (optional — replaces the two secretFile
+            # Host-generated secrets (optional — replaces the secretFile
             # paths below): on first boot a root oneshot creates
             # /var/lib/fegies-ci-secrets/{cache-secret,atticd-env} only when
             # missing (never overwrites; rotation stays manual, PRODUCTION §5).
-            # The consumer secretFile/secretPath options default to those
-            # paths; with this enabled, do NOT also set them explicitly.
+            # The consumer secretFile options default to those paths; with
+            # this enabled, do NOT also set them explicitly.
             secrets.enable = true;
             cacheServer.enable = true;                # loopback :4127
             nixMirror.enable = true;                  # pull-through mirror of cache.nixos.org, loopback :4129
-            nestedKvm.enable = true;                  # nested-KVM host guarantee (dev box: AMD, kvm_amd nested=1) — modprobe options + boot-time check gates slots
+            nestedKvm.enable = true;                  # nested-KVM host guarantee (modprobe nested=1 + boot-time check gates slots)
             atticCache.enable = true;                 # per-repo attic caches, loopback :4130
             pool = {
               enable = true;
@@ -196,11 +173,11 @@ read-only derived values — do not set them.)
 | `enable` | bool | `false` | Enable the on-demand per-job VM runner pool (dispatcher + slot template + slice + polkit). |
 | `repos` | list of `{ name, slots }` | `[]` | Repos served by the pool, one slot budget each. `name` matches `^[a-zA-Z0-9_-]+$` (no `.`; also the attic cache name); `slots` (positive int, default 1) is the per-repo concurrency cap. Must be non-empty when enabled. |
 | `dispatchTokenFile` | path | **required** | Read-only org PAT for the dispatcher's jobs list, repo map and orphan listing (loaded as `fegies-ci-dispatch-token` into the dispatcher unit). |
-| `forgejo.url` | str | `"https://gitea.fegies.me"` | Forgejo base URL (jobs list, repo map, runner registration). |
-| `forgejo.org` | str | `"fegies"` | Organization scope for runner registration and the jobs list. |
+| `forgejo.url` | str | `"https://gitea.fegies.me"` | Forgejo base URL (jobs list, repo map, runner registration). Must be `https://` unless the host is loopback (`127.0.0.1`, `localhost`, `[::1]`); asserted. |
+| `forgejo.org` | str | `"fegies"` | Organization scope for runner registration and the jobs list. Must match `[A-Za-z0-9._-]+`; asserted. |
 | `forgejo.runnerTokenFile` | path | **required** | Org API token for ephemeral org runner registration and orphan DELETE; loaded by slot units as `runner-token` (never enters a VM). |
-| `atticServerUrl` | str | `"http://10.0.2.2:4130"` | Attic base URL as seen from inside a VM (slirp gateway → host loopback); must match `atticCache.port`. Only used when `atticCache.enable`. |
-| `cacheServerUrl` | str | `"http://10.0.2.2:4127/"` | Actions cache server URL as seen from inside a VM (slirp gateway → host loopback). |
+| `atticServerUrl` | str | `"http://10.0.2.2:4130"` | Attic base URL as seen from inside a VM (slirp gateway → host loopback); its port must match `atticCache.port` when `atticCache.enable` (asserted). |
+| `cacheServerUrl` | str | `"http://10.0.2.2:4127/"` | Actions cache server URL as seen from inside a VM (slirp gateway → host loopback); its port must match `cacheServer.port` when `cacheServer.enable` (asserted). |
 | `cacheSecretFile` | path | **required** | Shared cache HMAC secret file (same value as `cacheServer.secretFile`); loaded by slot units as `cache-secret`. |
 | `image` | package | the flake's `ci-vm` package (`fegies-ci.packages.<system>.ci-vm`) | Runner VM image: linkFarm of `system.squashfs` / `kernel` / `initrd` / `kernel-params`. Override for a custom variant built with `fegies-ci.lib.mkRunnerImage { }`. When `./modules` is imported without the flake wrapper, there is no default and it must be set. |
 | `dispatchPackage` | package | built from `lib/fegies-ci-dispatch` (same as `fegies-ci.packages.fegies-ci-dispatch`) | Package providing `fegies-ci-run` (slot template ExecStart) and `fegies-ci-dispatch`. Plumb `self.packages.<system>.fegies-ci-dispatch` to share the build. |
@@ -257,7 +234,7 @@ secret-file options (`cacheServer.secretFile`, `pool.cacheSecretFile`,
 | `storagePath` | path | `"/var/lib/atticd/storage"` | Local storage directory (under atticd's StateDirectory). |
 | `databasePath` | path | `"/var/lib/atticd/server.db"` | Local sqlite database file (persists across restarts). |
 | `allowedHosts` | list of str | `[ "127.0.0.1:<port>" "10.0.2.2:<port>" ]` | Literal `Host` headers atticd accepts (guests send `10.0.2.2:<port>`, the host `127.0.0.1:<port>`); do not relax. |
-| `repos` | list of str | names of `pool.repos` | Caches to bootstrap (one per repo); set explicitly only for caches the pool does not serve. |
+| `repos` | list of str | names of `pool.repos` | Caches to bootstrap (one per repo); set explicitly only for caches the pool does not serve. Names must match `[a-zA-Z0-9_][a-zA-Z0-9_-]*` (no leading `-`; asserted). |
 | `keyFile` | path | `"/var/lib/fegies-attic/cache-keys"` | `{cache, public_key}` NDJSON entries (one per line) read into the VM seed (public trust anchor, 0644). |
 | `retentionPeriod` | null or str | `null` | Per-cache attic retention (e.g. `"7d"`); `null` ⇒ atticd GC never discards by age. |
 | `admWrapper` | package | unit-safe `atticd-atticadm` wrapper | `atticd-atticadm`-compatible executable the slot launcher uses for token minting (loads the secret env file per invocation). |
@@ -268,9 +245,9 @@ secret-file options (`cacheServer.secretFile`, `pool.cacheSecretFile`,
 | --- | --- | --- | --- |
 | `enable` | bool | `false` | Enable the host-side nginx pull-through mirror of the nix binary cache (default upstream `https://cache.nixos.org`); guests substitute from `http://10.0.2.2:<port>`. |
 | `package` | package | `pkgs.nginx` | nginx package the mirror runs. |
-| `port` | port | `4129` | Loopback TCP port the mirror listens on; the guest `nix.conf` substitutes from `10.0.2.2:<port>`. |
-| `maxCacheSize` | str | `"100G"` | On-disk size cap for the pull-through cache (`proxy_cache_path max_size=`; plain number with optional `k`/`m`/`g`/`t` suffix, e.g. `"50G"`). |
-| `upstream` | str | `"https://cache.nixos.org"` | Upstream origin (`scheme://host[:port]`, no path). Must be `https://` for any non-loopback host: an assertion rejects plain `http://` unless the host is a loopback stub (`127.0.0.1`, `localhost`, `[::1]`, with or without a port) — the flake checks/tests use `http://127.0.0.1:<port>`. |
+| `port` | port | `4129` | Loopback TCP port the mirror listens on. With `pool.enable` the default runner image bakes in `http://10.0.2.2:4129`, so the port must stay `4129` (asserted; a custom `pool.image` can use another port). |
+| `maxCacheSize` | str | `"100G"` | On-disk size cap for the pull-through cache (`proxy_cache_path max_size=`; plain non-zero number with optional `k`/`m`/`g`/`t` suffix, e.g. `"50G"`; `"0"` is rejected by an assertion). |
+| `upstream` | str | `"https://cache.nixos.org"` | Upstream origin (`scheme://host[:port]`, no path). Must be `https://` for any non-loopback host: an assertion rejects plain `http://` unless the host is a loopback stub (`127.0.0.1`, `localhost`, `[::1]`, with or without a port)|
 | `mirrorFlakeRegistry` | bool | `false` | Also serve a cached copy of the global flake registry JSON on a second vhost at `port+1` (guests use `flakeRegistryUrl`). |
 | `flakeRegistryUpstream` | str | `"https://channels.nixos.org"` | Upstream origin (`scheme://host[:port]`) for the flake-registry vhost; only used when `mirrorFlakeRegistry` is enabled. Same `https://`-unless-loopback assertion as `upstream`. |
 | `mirrorUrl` | str (read-only) | derived `http://10.0.2.2:<port>` | Guest-side substituter URL (single source of truth for the guest `nix.conf`). |
@@ -308,7 +285,7 @@ guest module.
 | `fetchInterval` | str | `"3s"` | How often the idle VM polls Forgejo for a job. |
 | `cacheEnabled` | bool | `true` | Whether jobs get access to the fleet Actions cache via the in-VM proxy. |
 | `extraSystemPackages` | list of package | `[]` | Extra packages jobs may rely on inside the VM. |
-| `nestedKvmHostPassthrough` | bool | `true` | Pass the nested-KVM modprobe options through to the appliance so the guest's kvm vendor module exposes nested virtualization (pipeline test-VMs can boot with `-cpu host`). |
+| `nestedKvmHostPassthrough` | bool | `true` | Pass the nested-KVM modprobe options through to the appliance so the guest's kvm vendor module exposes nested virtualization (NixOS VM tests inside a job can boot with `-cpu host`). |
 
 ## Repo layout
 
@@ -327,5 +304,6 @@ guest module.
 | `lib/fegies-ci-nix-push-hook.sh` | guest-side nix `post-build-hook`: `attic push --no-closure` of `OUT_PATHS` (never fails the build; skips `pull_request` events) |
 | `lib/mk-runner-image.nix` | builds the four direct-kernel artifacts from the VM config (kernel-free zstd squashfs of the stage-2 tree + kernel/initrd/kernel-params) |
 | `tests/` | mock Forgejo (v15.0.12 Actions API subset incl. jobs list + org repos) + unittest contracts (mock REST, push-hook, nested-KVM check, nix-mirror) + the e2e harness (dispatch leg + launcher) |
-| `docs/PLAN.md` | the full investigation & plan |
-| `docs/PRODUCTION.md` | per-host pre-roll checklist + on-call runbook |
+| `docs/PLAN.md` | architecture, design rationale, security model, verified status & live gates |
+| `docs/THREAT-MODEL.md` | assets, actors, mitigations, accepted residual risks |
+| `docs/PRODUCTION.md` | per-host prerequisites, rotation, on-call runbook |

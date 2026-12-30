@@ -1,68 +1,43 @@
 # Host-side nginx pull-through mirror of `https://cache.nixos.org` for the
 # per-job runner VM fleet.
 #
-# ── GUEST-SIDE CONTRACT (read this first) ──────────────────────────────── #
-# The runner VMs (guest side, a *different* module/workstream) substitute
-# from this mirror at
+# ── GUEST-SIDE CONTRACT ─────────────────────────────────────────────────── #
+# The runner VMs substitute from this mirror at
 #
 #     http://10.0.2.2:<port>          # default: http://10.0.2.2:4129
 #
-# `10.0.2.2` is QEMU slirp's gateway address: guest traffic there is NAT'ed
-# to the *host's* loopback, where the vhost below listens (127.0.0.1 only).
-# The URL is exported as the read-only option
-# `fegies.ci.nixMirror.mirrorUrl`; do NOT hand-write the address anywhere
-# else. Changing `fegies.ci.nixMirror.port` without re-rendering the guest
-# `nix.conf` (runner VM module) breaks every job silently.
+# `10.0.2.2` is QEMU slirp's gateway address: guest traffic there is NAT'ed to
+# the host's loopback, where the vhost below listens (127.0.0.1 only). The
+# URL is exported as the read-only option `fegies.ci.nixMirror.mirrorUrl`.
+# The default runner image bakes in `http://10.0.2.2:4129`; modules/pool.nix
+# asserts that the port matches when the mirror and pool are both enabled.
 #
-# This file wires ONLY the host side — guest substituter config is not here.
+# This file wires ONLY the host side — the guest substituter config lives in
+# modules/vm-image.nix.
 #
-# ── Design notes ───────────────────────────────────────────────────────── #
-# * Byte-passthrough: nginx `proxy_cache` in front of the origin; responses —
-#   including `.narinfo` signatures — are cached and served untouched. No
-#   secret, no key material, no access to /nix or any other cache: guests
-#   verify substitutions with their own signature checks.
+# ── Design notes ────────────────────────────────────────────────────────── #
+# * Byte-passthrough: nginx `proxy_cache` in front of the origin; responses
+#   including `.narinfo` signatures are cached and served untouched. No
+#   secret, no key material, no access to /nix: guests verify substitutions
+#   with their own signature checks.
 # * `proxy_cache_lock on` collapses the thundering herd when N VMs ask for
-#   the same narinfo in lockstep: one origin fetch fills the cache and the
-#   waiters are served from it.
+#   the same narinfo: one origin fetch fills the cache, waiters are served
+#   from it.
 # * Per-URI TTL pattern:
-#     /nar/*            200 → 365d  (content-addressed NAR = near-immutable;
-#                        upstream Cache-Control/Expires passthrough wins)
+#     /nar/*            200 → 365d  (content-addressed NAR; upstream
+#                        Cache-Control/Expires passthrough wins)
 #     *.narinfo         200 → 24h   (hash-prefixed name = immutable)
-#                       404 → 60s   (negative caching, so a missing narinfo
-#                        doesn't retry-storm the origin across the fleet)
-#     /nix-cache-info   200 → 60s   (fields pass through untouched, keeping
-#                        the origin's `Priority: 40` semantics)
+#                       404 → 60s   (negative caching, no retry-storm)
+#     /nix-cache-info   200 → 60s   (fields pass through untouched)
 #     everything else   plain uncached passthrough.
-# * Same systemd-hardening family as modules/cache-server.nix: dedicated
-#   user, loopback bind, UMask 0077, Protect*, RestrictAddressFamilies,
-#   empty CapabilityBoundingSet, StateDirectory — and no access to /nix.
-# * The nginx config is generated statically (pkgs.writeText) so flake
-#   checks can `nginx -t` it offline; every writable path (pid, cache
-#   dir) is RELATIVE to nginx's `-p` prefix, so the identical file runs
-#   from /var/lib (StateDirectory) and from throwaway test prefixes.
-#
-# TODO(later phases):
-#  - the upstream is resolved statically (getaddrinfo at unit start);
-#    `systemctl restart` picks up DNS changes. Swap in a `resolver` block
-#    only if this ever bites.
-#  - NARs bigger than nginx's temp-file budget (default 1 GiB) stream
-#    through uncached; raise `proxy_max_temp_file_size` if the footprint
-#    profile demands caching them.
-#  - `mirrorFlakeRegistry` mirrors only the registry JSON; the `github:`
-#    fetches its entries reference still go directly from the guest (nix
-#    resolves `github:` specs itself). Full registry mirroring would need
-#    nix-side config and is out of scope.
-#  - TLS verification uses the nixpkgs CA bundle; pinning a custom CA for a
-#    self-hosted origin would need an extra option.
-#  - Abuse hardening: plain HTTP is only accepted for a loopback upstream
-#    (asserted below; tests use `http://127.0.0.1:<port>`), the catch-all
-#    `location /` is GET/HEAD-only (`limit_except`), and 4xx/5xx responses
-#    are journal-logged while 2xx/3xx cache traffic stays silent. No
-#    per-IP `limit_req`: every guest reaches the mirror from the same
-#    slirp NAT address (10.0.2.2 → host loopback), so a per-IP bucket is a
-#    single shared fleet bucket; legit `nix` fetches narinfo for hundreds
-#    of deps in parallel and a tight bucket risks breaking heavy builds.
-#    If a runaway loop ever shows up, throttle the guest's nix, not here.
+# * Hardening: GET/HEAD-only proxying, conditional 4xx/5xx journal logging,
+#   https-unless-loopback upstream assertion, loopback-only listener, and the
+#   same systemd hardening family as modules/cache-server.nix.
+# * Upstream is resolved once at unit start (no dynamic `resolver` block).
+# * NARs above nginx's temp-file budget (default 1 GiB) stream through
+#   uncached.
+# * `mirrorFlakeRegistry` mirrors only the registry JSON; `github:` fetches
+#   from its entries still go directly from the guest.
 {
   config,
   lib,
@@ -96,8 +71,7 @@ let
   stateDir = "/var/lib/fegies-ci-nix-mirror";
 
   # host[:port] of an upstream URL — used as the proxied Host header and as
-  # the TLS SNI name. A *static* proxy_pass is resolved once at nginx startup
-  # (getaddrinfo), which is intentional; see the TODO above.
+  # the TLS SNI name. A static proxy_pass is resolved once at nginx startup.
   upstreamHostOf =
     url:
     let
@@ -112,10 +86,9 @@ let
   upstreamHost = upstreamHostOf cfg.upstream;
   registryUpstreamHost = upstreamHostOf cfg.flakeRegistryUpstream;
 
-  # Plain `http://` is only tolerated for a loopback origin: only
-  # 127.0.0.1, localhost or [::1] (with or without a port) are accepted
-  # (the offline flake checks and tests point at a local stub). Anything
-  # else would ship a guest-reachable mirror's origin traffic in clear text.
+  # Plain `http://` is only tolerated for a loopback origin: 127.0.0.1,
+  # localhost or [::1] (with or without a port). Anything else would ship a
+  # guest-reachable mirror's origin traffic in clear text.
   isLoopbackHttpUpstream =
     url:
     let
@@ -136,8 +109,7 @@ let
   configFile = pkgs.writeText "fegies-ci-nix-mirror.conf" ''
     # Generated by modules/nix-mirror.nix — do not edit.
     # All writable paths (pid, cache, temp dirs) are relative to nginx's
-    # --prefix: production runs with -p ${stateDir}
-    # (systemd StateDirectory), the flake checks use throwaway prefixes.
+    # --prefix: the unit runs with -p ${stateDir} (systemd StateDirectory).
 
     pid nginx.pid;
     error_log stderr warn;
@@ -261,7 +233,7 @@ ${optionalString cfg.mirrorFlakeRegistry ''
         # Serves the registry JSON (priority semantics and TTLs unchanged —
         # the origin is authoritative; this only shaves the fetch latency).
         # The `github:` fetches inside the JSON still leave the guest
-        # directly; see the TODO in the module header.
+        # directly.
         server {
             listen 127.0.0.1:${toString (cfg.port + 1)};
             server_name _;
@@ -334,9 +306,8 @@ in
       description = ''
         Upstream origin the mirror pulls from: plain `scheme://host[:port]`
         (no path). Must be `https://` for any non-loopback host (an assertion
-        rejects plain `http://` except a loopback stub: `127.0.0.1`,
-        `localhost` or `[::1]`). Keep the default for production; the flake
-        checks and tests override it with a loopback stub server.
+        rejects plain `http://` except for `127.0.0.1`, `localhost` or
+        `[::1]`). Keep the default for production.
       '';
     };
 
@@ -364,9 +335,7 @@ in
         Upstream origin for the flake-registry vhost: plain
         `scheme://host[:port]` (no path). `https://` required for non-loopback
         hosts, same loopback-only `http://` allowance as `upstream`. Only used
-        when `mirrorFlakeRegistry` is enabled; the offline flake checks
-        override it with a loopback stub (static proxy_pass needs resolvable
-        names).
+        when `mirrorFlakeRegistry` is enabled.
       '';
     };
 
@@ -428,8 +397,7 @@ in
         }
         {
           # Plain http:// to a non-loopback host would put the mirror's
-          # origin traffic on the wire unencrypted. Only the offline
-          # test/flake-check loopback stub may use http://.
+          # origin traffic on the wire unencrypted.
           assertion =
             lib.hasPrefix "https://" cfg.upstream
               || isLoopbackHttpUpstream cfg.upstream;

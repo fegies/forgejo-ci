@@ -1,15 +1,11 @@
 # Persistent host-side Actions cache server shared by all per-job runner VMs.
 #
-# The runners' in-VM cache *proxy* forwards to this server, signing requests
+# The runners' in-VM cache proxy forwards to this server, signing requests
 # with a shared HMAC secret (`cacheSecretFile`). Jobs only ever see a one-time
-# ACTIONS_CACHE_URL for the proxy; the secret never reaches job processes.
-# Server-side scoping (per repository, PR write isolation) and retention
-# (7d unused / 30d absolute) are built into forgejo-runner.
-#
-# NOTE: config verified against runner 13.3.0 (`host` binds 127.0.0.1
-# empirically; slirp keeps guests working via 10.0.2.2 → host loopback) and
-# exercised from the e2e harness (loopback listen-assertion). A full
-# actions/cache round trip remains a §7 gate.
+# ACTIONS_CACHE_URL for the proxy. Server-side scoping (per repository, PR
+# write isolation) and retention (7d unused / 30d absolute) are built into
+# forgejo-runner. The server binds 127.0.0.1; slirp maps guest traffic from
+# 10.0.2.2 onto host loopback.
 {
   config,
   lib,

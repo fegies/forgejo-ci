@@ -1,93 +1,47 @@
-# Builds the DIRECT-KERNEL boot artifacts for a per-job CI runner VM.
+# Builds the direct-kernel boot artifacts for a per-job CI runner VM:
+# system.squashfs, kernel, initrd and kernel-params, returned as
+#   { storeSquashfs; kernel; initrd; kernelParams; }
+# and consumed by the dispatcher's job template (fegies-ci-run job.json image
+# paths). flake.nix wraps them into the `ci-vm` linkFarm.
 #
-# Replacement for the old make-disk-image.nix flow: no qcow2 root disk, no
-# grub (`boot.loader.grub` is off in modules/vm-image.nix).
+# kernelParams is assembled here from config.boot.kernelParams plus
+# `init=<toplevel>/prepare-root`, not via boot.kernelParams: the toplevel
+# builder embeds config.boot.kernelParams in bootspec, which would make the
+# toplevel derivation depend on itself.
 #
-# Returns an attribute set consumed by the dispatcher's job template
-# (`fegies-ci-run` job.json image paths); flake outputs must stay derivations, so
-# packages.x86_64-linux.ci-vm is a linkFarm of exactly these four artifacts
-# (system.squashfs / kernel / initrd / kernel-params):
+# The guest store is intentionally NOT the complete nix closure.
+# system.squashfs is cut from the stage-2 tree of the toplevel —
 #
-#   {
-#     storeSquashfs  — path of `…/system.squashfs` (zstd): the compressed
-#                      stage-2 store tree (see below)
-#     kernel         — path of `${config.system.build.kernel}/…/bzImage`
-#     initrd         — path of `${config.system.build.initialRamdisk}/initrd`
-#     kernelParams   — one-line text file with the kernel cmdline
-#                      (MUST contain console=ttyS0)
-#   }
-#
-# kernelParams is assembled HERE, from config.boot.kernelParams plus
-# `init=<toplevel>/prepare-root`, and deliberately NOT via boot.kernelParams:
-# this pin's toplevel builder always runs the bootspec writer and that
-# writer embeds config.boot.kernelParams — putting the toplevel into
-# kernelParams would make the toplevel derivation depend on itself.
-# (`root=fstab` is appended to boot.kernelParams automatically by this pin's
-# boot.initrd module; console=ttyS0 comes from modules/vm-image.nix.)
-#
-# The STAGE-2 TREE cutting approach (and why):
-#
-#   The guest store is intentionally NOT the complete nix closure.
-#   system.squashfs is cut from the stage-2 tree of the toplevel — a
-#   find -L style walk of
-#
-#     ${toplevel}/init           (this pin: a copy of the systemd binary;
-#                                 stage 1 is systemd-in-initramfs now)
-#     ${toplevel}/prepare-root   (this pin's stage-2: mount root pieces and
-#                                 re-activate; executed via `init=`)
+#     ${toplevel}/init           (this pin: a copy of the systemd binary)
+#     ${toplevel}/prepare-root   (this pin's stage-2; executed via `init=`)
 #     ${toplevel}/activate       (activation script, re-run at every boot)
 #     ${toplevel}/etc            (→ /etc activation script and its targets)
 #     ${toplevel}/sw             (→ the system-path user environment)
 #
-#   plus the store paths those trees REFERENCED (extracted transitively
-#   from script text and symlink targets), hardlinked into
-#   /nix/store/<...> inside the squashfs. Because this pin's systemd initrd
-#   resolves `init=` INSIDE the (real) root, the diet toplevel directory
-#   itself — everything except kernel/initrd/bootloader bits — is copied at
-#   its own store path, and the kernel cmdline gains
-#   init=<that path>/prepare-root.
+#   — plus the store paths those trees reference (extracted transitively from
+#   script text and symlink targets), hardlinked into /nix/store/<...> inside
+#   the squashfs. The diet toplevel directory (everything except
+#   kernel/initrd/bootloader bits) is copied at its own store path so
+#   `init=<that path>/prepare-root` resolves inside the real root.
 #
-#   NOT via pkgs.closureInfo { rootPaths = [ toplevel ] }: that would tie
-#   the toplevel's closure — and thus the kernel and initialRamdisk
-#   derivations — back into the squashfs builder. unsafeDiscarOutputDependency-
-#   style tricks are equally NOT wanted: the squashfs derivation must build
-#   without the kernel drv ever entering it.
+#   Not via pkgs.closureInfo: that would tie the toplevel's closure — and
+#   thus the kernel and initialRamdisk derivations — back into the squashfs
+#   builder. The squashfs derivation must build without the kernel drv ever
+#   entering it.
 #
-# IN-BUILDER STRUCTURAL GUARD (required): the builder FAILS if any gathered
-#   store path has the kernel drv (or the initialRamdisk drv) as its store
-#   prefix — matched by hash-stripped store basename against
-#   `linux-<version>` / `initrd-linux-<version>` (all outputs of those drvs
-#   share that base name, and drvs derived from the kernel such as the
-#   shrunk modulesClosure, `linux-<version>-shrunk`, start with it too).
-#   This both proves the exclusion and guards against future nixpkgs pin
-#   changes sneaking kernel references back into the stage-2 tree (a module
-#   that starts loading modules from the real root again would pull
-#   /lib/modules — the kernel drv — into the walked trees). The empirical
-#   verification for THIS pin lives in the flake check
-#   `ci-vm-stage2-kernel-free` (flake.nix), driven by the builder's
-#   manifest — not as a one-off shell.
+# STRUCTURAL GUARD: the builder fails if any gathered store path has the
+#   kernel or initrd drv as its store prefix (matched by hash-stripped
+#   basename against `linux-<version>` / `initrd-linux-<version>`, including
+#   derived paths such as `linux-<version>-shrunk`). This proves the exclusion
+#   for this pin and guards against future nixpkgs changes sneaking kernel
+#   references back into the stage-2 tree. The flake check
+#   `ci-vm-stage2-kernel-free` re-proves it from the builder manifest.
 #
-# GUEST STORE CAVEAT (deliberate; documented, not fixed): the store is NOT
-#   a complete closure — kernel and initrd derivations are excluded (the
-#   kernel rides on the host command line, the initrd inside the
-#   initramfs). Guests must NOT run `nix-store --verify` (it would report
-#   missing references). GC whiteouts land on the per-job overlay upper
-#   disk.
+# GUEST STORE CAVEAT: the store is not a complete closure — kernel and
+#   initrd derivations are excluded (the kernel rides on the host command
+#   line, the initrd inside the initramfs). Guests must NOT run
+#   `nix-store --verify` (it would report missing references).
 #
-# Boot layout consumed by modules/pool.nix + fegies-ci-run (lib/fegies-ci-dispatch)
-# (WORKSTREAM C):
-#
-#   qemu-system-x86_64 …
-#     -kernel  …/bzImage
-#     -initrd  …/initrd
-#     -append "$(cat …/kernel-params)"          (console=ttyS0 … init=…)
-#     -drive system.squashfs,if=none,read-only=on,format=raw (virtio-blk-pci)
-#     -drive upper.raw,if=none,format=raw                 (sparse raw overlay upper)
-#     + per-job tmp / repo disks (see modules/vm-image.nix — mounted at
-#       /tmp and the runner workdir_parent).
-#   Every drive carries qemu `serial=…` so the guest sees stable
-#   /dev/disk/by-id/virtio-<serial> paths regardless of enumeration order
-#   (modules/vm-image.nix binds its disks to those names).
 {
   # The nixpkgs flake to build against. Defaults to this flake's pin
   # (github:NixOS/nixpkgs nixos-26.11); override to track the consumer's

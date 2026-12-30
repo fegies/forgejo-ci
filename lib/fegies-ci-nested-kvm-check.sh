@@ -3,28 +3,22 @@
 #
 # Installed by fegies.ci.nestedKvm.enable (modules/nested-kvm.nix):
 #   boot.extraModprobeConfig gains 'options kvm-intel nested=1' AND
-#   'options kvm_amd nested=1' (vendor-agnostic: the vendor-mismatching
-#   line is inert — modprobe tolerates configuration for a module that is
-#   not currently loaded; a dangling options/ entry simply never matches
-#   and never errors, '-' and '_' are equivalent to modprobe at lookup).
-# Pool slots (modules/pool.nix) `require` + order-after this unit when the
-# option is on, so a failed check blocks every slot start with THIS
-# journal as the first operator-visible evidence.
+#   'options kvm_amd nested=1' (the vendor-mismatching line is inert; '-' and
+#   '_' are equivalent at modprobe lookup). Pool slots (modules/pool.nix)
+#   `require` + order-after this unit when the option is on, so a failed
+#   check blocks every slot start with this journal as the evidence.
 #
-# Vendor policy (docs/PRODUCTION.md §2): vendor-appropriate. The fleet's
-# dev box is AMD — kvm_amd nested=1 verified 2026-12-13; Intel hosts need
-# kvm-intel nested=1. The modprobe.d side uses the DASH alias `kvm-intel`
-# while sysfs module directories are UNDERSCORE-named (kvm_intel,
-# kvm_amd) — both spellings resolve to the same loaded module; only the
-# sysfs spelling is probed here. Parameter files live at
+# Vendor policy: vendor-appropriate. modprobe.d uses the dash alias
+# `kvm-intel`; sysfs module directories are underscore-named (kvm_intel,
+# kvm_amd) — only the sysfs spelling is probed here. Parameter files live at
 # /sys/module/<module>/parameters/nested.
 #
-# Decision table (exit 1 + LOUD stderr remedy unless the row says OK):
+# Decision table (exit 1 + loud stderr remedy unless the row says OK):
 #   ┌─────────────────────────────────────────────────────────┬────────────┐
 #   │ observed state                                          │ result     │
 #   ├─────────────────────────────────────────────────────────┼────────────┤
-#   │ kvm_intel present, its nested ∈ {Y,1}, dev node chardev │ 0 (OK)     │
-#   │ kvm_amd  present (kvm_intel absent), nested ∈ {Y,1},    │ 0 (OK)     │
+#   │ kvm_intel present, nested ∈ {Y,1}, dev node chardev     │ 0 (OK)     │
+#   │ kvm_amd present (kvm_intel absent), nested ∈ {Y,1},     │ 0 (OK)     │
 #   │                                          dev node ok    │            │
 #   │ detected vendor's nested ∈ {N,0} (or param unreadable)  │ 1 + reload │
 #   │                                                         │ remedy     │
@@ -32,24 +26,18 @@
 #   │ nested ok but dev node missing / not a chardev          │ 1 + devnode│
 #   │                                                         │ remedy     │
 #   └─────────────────────────────────────────────────────────┴────────────┘
-# Detection is alias-level per the mission: PREFER kvm-intel, ELSE kvm_amd
-# (first sysfs dir wins). A preferred module present-but-off does NOT
-# silently fall through to the other vendor — that would mask exactly the
-# misconfiguration this check exists for; the remedy names the detected
-# vendor instead.
+# Detection prefers kvm-intel, else kvm_amd (first sysfs dir wins). A
+# preferred module present-but-off does not silently fall through to the
+# other vendor; the remedy names the detected vendor instead.
 #
-# Env contract (lib/*.sh convention: plain shell, tools via PATH only):
+# Env contract (tools via PATH only):
 #   FEGIES_SYS_ROOT  default /sys      — sysfs root to probe (tests)
-#   FEGIES_DEV_KVM   default /dev/kvm  — device node to probe (tests; the
-#                                        unit runs with the real default)
+#   FEGIES_DEV_KVM   default /dev/kvm  — device node to probe (tests)
 #
-# Output contract: on success exactly ONE summary line on stdout (the
-# journal summary). On failure a multi-line LOUD remedy on stderr —
-# including the hypercall reload path for the nested-off-at-runtime case,
-# because modprobe.d options apply only at module LOAD time: a kvm module
-# loaded before the option config landed (or before the module reloaded)
-# stays nested-off until reloaded — hence the "eval-time guard did not
-# catch it" phrasing: declarative config alone cannot fix live state.
+# Output contract: on success exactly ONE summary line on stdout (journal
+# summary). On failure a multi-line loud remedy on stderr (including the
+# module reload path for the nested-off-at-runtime case: modprobe.d options
+# apply only at module load time).
 
 set -euo pipefail
 
@@ -119,27 +107,23 @@ if [ -n "$scalar_findings" ]; then
   done
   case "$remedy_kind" in
     reload)
-      loud "remedy — hypercall reload required: modprobe -r $vendor kvm; modprobe $vendor nested=1"
-      loud "  (or reboot after configuring 'options $vendor nested=1' in modprobe.d —"
-      loud "   fegies.ci.nestedKvm.enable writes it declaratively; the fleet's dev box is AMD:"
-      loud "   kvm_amd nested=1 verified 2026-12-13, Intel hosts use kvm-intel nested=1)"
-      loud "  eval-time guard did not catch it: modprobe.d options apply only at module LOAD —"
-      loud "  a kvm module loaded before the options landed stays nested-off until reloaded."
+      loud "remedy — module reload required: modprobe -r $vendor kvm; modprobe $vendor nested=1"
+      loud "  (or reboot after fegies.ci.nestedKvm.enable has written 'options $vendor nested=1'"
+      loud "   to modprobe.d; modprobe.d options apply only at module LOAD time.)"
       ;;
     modprobe)
       loud "remedy — load the vendor-appropriate module: 'modprobe kvm_amd' (AMD) or 'modprobe kvm_intel' (Intel)."
-      loud "  If modprobe itself fails, the host CPU/firmware really does not offer KVM —"
-      loud "  the fegies-ci pool cannot run VM jobs on this host at all."
+      loud "  If modprobe itself fails, the host CPU/firmware does not offer KVM —"
+      loud "  the pool cannot run VM jobs on this host."
       ;;
     devnode)
       loud "remedy — restore the KVM chardev: ensure the kvm module is loaded (modprobe kvm_amd / kvm_intel)"
-      loud "  and udev creates $dev_kvm (udev rule or 'mknod $dev_kvm c 10 232'); pool slots need it —"
-      loud "  modules/pool.nix keys the slot user into group kvm and must NOT run with PrivateDevices."
+      loud "  and udev creates $dev_kvm (or 'mknod $dev_kvm c 10 232'); pool slots need it."
       ;;
   esac
-  loud "see docs/PRODUCTION.md §2 and fegies.ci.nestedKvm (option surface)."
+  loud "see docs/PRODUCTION.md §2 and fegies.ci.nestedKvm."
   exit 1
 fi
 
 # Success: exactly one summary journal line (stdout → journald).
-say "OK vendor=$vendor nested=$nested (Y/1 accepted), $dev_kvm chardev present — nested KVM usable by fegies-ci pool VMs (vendor-appropriate: AMD= kvm_amd here, verified 2026-12-13; Intel= kvm-intel)"
+say "OK vendor=$vendor nested=$nested (Y/1 accepted), $dev_kvm chardev present — nested KVM usable by fegies-ci pool VMs"

@@ -19,12 +19,11 @@
 #                 │  on the host (no-journal ephemeral ext4), write seed.json
 #                 └─ exec qemu-system-x86_64 (direct kernel, raw drives)
 #
-# There are NO per-repo × slot want-links: the template is never started at
-# boot, the dispatcher starts/stops instances on demand. Memory/concurrency
-# admission (per-repo slots, maxConcurrent, MemAvailable ≥ minFreeMiB) and
-# orphan runner / stale job-dir sweeps all live in the dispatcher loop
-# (lib/fegies-ci-dispatch); no persistent dispatcher state, no prune/reset
-# timers.
+# The template is never started at boot; the dispatcher starts/stops
+# instances on demand. Memory/concurrency admission (per-repo slots,
+# maxConcurrent, MemAvailable ≥ minFreeMiB) and orphan runner / stale job-dir
+# sweeps all live in the dispatcher loop (lib/fegies-ci-dispatch); no
+# persistent dispatcher state.
 #
 # Secrets: long-lived host tokens never enter a VM and only enter the units
 # that need them via LoadCredential:
@@ -172,23 +171,12 @@ let
   atticTokenValidity = "9h";
 
   # ── Duration parsing for `runtimeMaxSec` ────────────────────────────────
-  # systemd's `RuntimeMaxSec=` accepts a systemd timespan; the assertion below
-  # needs its value in seconds to compare against the attic token validity.
-  # Supported subset (enough for RuntimeMaxSec and the token validity):
-  #   <integer><unit>, repeated terms summed, optional whitespace between
-  #   terms, units: w (604800 s), d (86400 s), h (3600 s), m (60 s), s (1 s);
-  #   a bare integer without a unit is seconds. Examples: "2h30m", "1h 30m",
-  #   "90s", "1d", "540". Anything else (unknown unit, garbage, empty string,
-  #   fractional values) is rejected with a clear error — never silently
-  #   defaulted to 0 or a mis-parse.
-  #
-  # Implementation: `builtins.match` anchors at both ends of the input, so
-  # the regex `([0-9]+)([wdhms])?[[:space:]]*(.*)` splits the remaining string
-  # into `(integer, optional unit, trailing whitespace, rest)`; the rest's
-  # shorter length gives the consumed prefix, and the loop walks the rest
-  # until it is empty. Whitespace between terms is consumed with the term;
-  # trailing whitespace is accepted, leading whitespace is rejected (rest
-  # starts with a non-digit, so the match is null).
+  # systemd's `RuntimeMaxSec=` accepts a timespan; the assertion below needs
+  # it in seconds to compare against the attic token validity. Accepted:
+  # integer terms with units w/d/h/m/s (summed, optional whitespace between
+  # terms); a bare integer is seconds. Anything else is rejected with a clear
+  # error. Implementation: `([0-9]+)([wdhms])?[[:space:]]*(.*)` peels one
+  # term at a time; the tail's length gives the consumed prefix.
   durationUnits = {
     w = 604800;
     d = 86400;
@@ -664,8 +652,8 @@ in
       # Forgejo base URL: the org runner token and read-only dispatch token
       # travel on every request, so plain `http://` to a non-loopback host
       # would put them on the wire in clear text. Only a loopback Forgejo
-      # (127.0.0.1, localhost, [::1]; with or without port — the e2e/tests
-      # mock) may be plain http://. Same rule as modules/nix-mirror.nix.
+      # (127.0.0.1, localhost, [::1]; with or without port) may be plain
+      # http://. Same rule as modules/nix-mirror.nix.
       {
         assertion = forgejoUrlOk;
         message =
@@ -738,10 +726,9 @@ in
       wants = [ "network-online.target" ];
       # Nested-KVM boot check (modules/nested-kvm.nix), when enabled: the
       # check is wanted+before multi-user.target; `requires` propagates its
-      # failure ("dependency failed"), so a host whose runtime kvm state
-      # diverges from the declared modprobe options cannot start slots —
-      # the check's LOUD remedy is the first thing in the journal. Empty
-      # optionals keep byte-stable semantics when nestedKvm is off.
+      # failure, so a host whose runtime kvm state diverges from the declared
+      # modprobe options cannot start slots; the check's remedy is the first
+      # thing in the journal.
       after = [ "network-online.target" ]
         ++ lib.optionals nestedKvmEnabled [
           "fegies-ci-nested-kvm-check.service"
@@ -777,9 +764,8 @@ in
         Group = "fegies-ci-pool";
         StateDirectory = "fegies-ci-pool";
         StateDirectoryMode = "0700";
-        # Org runner token + cache HMAC secret. Per-repo PATs are gone:
-        # registration is org-scoped and repo-scoping rides the ephemeral
-        # token + job `repo_id` + repo-scoped attic token.
+        # Org runner token + cache HMAC secret (repo scoping rides the
+        # job `repo_id` + ephemeral runner token + repo-scoped attic token).
         LoadCredential = slotCredentials;
         # File perms / resource caps: per-slot VM RAM must fit inside
         # MemoryMax (pool.memory + 512 MiB QEMU overhead; MemoryHigh = +256).
@@ -788,16 +774,13 @@ in
         MemoryHigh = "${toString (cfg.memory + 256)}M";
         MemoryMax = "${toString slotMemoryMaxMiB}M";
         LimitNOFILE = 65536;
-        # Hardening: the dispatcher's proven-safe set (serviceConfig below),
-        # applied to the slot template too. The slot runs fegies-ci-run
-        # (Rust, no JIT), mkfs.ext4 (e2fsprogs, no JIT) and the atticd-atticadm
-        # wrapper as child processes, then execs QEMU (a separate process,
-        # not affected by MemoryDenyWriteExecute once exec'd into — the
-        # dispatcher sets it too and runs). Deliberately NOT set here:
-        # PrivateUsers (would need KVM chardev ownership mapped), PrivateDevices
-        # (needs /dev/kvm), SystemCallFilter / RestrictNamespaces (unproven for
-        # QEMU/KVM). The slot needs no polkit grant: it runs as fegies-ci-pool
-        # and never calls systemd (the dispatcher does, over D-Bus).
+        # Hardening: the dispatcher's set, applied to the slot template too.
+        # The slot runs fegies-ci-run (Rust), mkfs.ext4 and the atticd-atticadm
+        # wrapper as child processes, then execs QEMU (a separate process, so
+        # MemoryDenyWriteExecute does not apply once exec'd). Deliberately
+        # NOT set: PrivateUsers (KVM chardev ownership mapping unproven),
+        # PrivateDevices (needs /dev/kvm), SystemCallFilter / RestrictNamespaces
+        # (unproven for QEMU/KVM).
         CapabilityBoundingSet = "";
         NoNewPrivileges = true;
         PrivateTmp = true;
@@ -838,9 +821,8 @@ in
         "fegies-ci-nested-kvm-check.service"
       ];
 
-      # No external tools needed: the dispatcher talks to systemd directly
-      # over the system bus (D-Bus StartUnit/StopUnit, granted by the polkit
-      # rule below).
+      # The dispatcher talks to systemd directly over the system bus
+      # (D-Bus StartUnit/StopUnit, granted by the polkit rule below).
       unitConfig = {
         # Bounded crash-loop backstop: a fatal config/credential error must
         # not turn Restart= into an endless restart every 10 s that spams
@@ -915,15 +897,10 @@ in
 
     # ── Polkit: grant fegies-ci-pool manage-units for fegies-ci-pool@* ──
     #
-    # systemd checks org.freedesktop.systemd1.manage-units for StartUnit/
-    # StopUnit with the action details holding `unit` (the full unit name,
-    # e.g. fegies-ci-pool@repo.handle.service) and `verb` (start/stop). The
-    # rule allows ONLY subject.user == fegies-ci-pool, ONLY manage-units,
-    # ONLY units matching `^fegies-ci-pool@[a-zA-Z0-9_.-]+\.service$` (a
-    # concrete instance, never the bare template `fegies-ci-pool@.service`),
-    # and ONLY start/stop verbs.
-    # Everything else falls through to the default polkit policy/decisions
-    # (rule returns undefined = abstain, never an explicit deny).
+    # Allows ONLY subject.user == fegies-ci-pool, ONLY manage-units, ONLY
+    # concrete `fegies-ci-pool@<instance>.service` units (never the bare
+    # template), and ONLY start/stop. Everything else falls through to the
+    # default polkit policy (rule returns undefined = abstain).
     security.polkit.enable = true;
     security.polkit.extraConfig = lib.mkAfter ''
       // fegies-ci on-demand pool: the dispatcher manages fegies-ci-pool@

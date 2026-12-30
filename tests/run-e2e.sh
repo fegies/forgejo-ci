@@ -39,9 +39,9 @@
 # Knobs (environment, every value defaultable):
 #   FEGIES_E2E_IMAGE            already-built ci-vm package dir containing
 #                               system.squashfs/kernel/initrd/kernel-params
-#                               (linkFarm, WORKSTREAM C — no nixos.qcow2
-#                               anymore). Unset: built here from the repo
-#                               flake (packages.x86_64-linux.ci-vm).
+#                               (the direct-kernel linkFarm). Unset: built
+#                               here from the repo flake
+#                               (packages.x86_64-linux.ci-vm).
 #   FEGIES_E2E_RUNNER           forgejo-runner package dir (bin/forgejo-runner)
 #                               or the binary directly. Unset: built here
 #                               (packages.x86_64-linux.forgejo-runner).
@@ -310,7 +310,7 @@ run_direct() {
 
 run_sandbox() {
   SANDBOX_RUNNER="$(as_store_path "$RUNNER_PATH")"
-  # WORKSTREAM C: the image is a linkFarm whose entries are symlinks into
+  # The image is a linkFarm whose entries are symlinks into
   # OTHER derivations — a flat `nix store add` of the farm dir would carry
   # dangling symlinks (the builder's sandbox only sees its own closure).
   # Add the RESOLVED artifact paths instead (existing /nix/store paths are
@@ -368,7 +368,7 @@ run_sandbox() {
       ];
       # the copied sources (PATH attrs -> store-path env vars below)
       inherit srcTests srcLib;
-      # direct-kernel artifacts (WORKSTREAM C): resolved real store paths
+      # direct-kernel artifacts: resolved real store paths
       squashfs = /. + (builtins.getEnv "FEGIES_E2E_SBX_SQUASHFS");
       kernel = /. + (builtins.getEnv "FEGIES_E2E_SBX_KERNEL");
       init = /. + (builtins.getEnv "FEGIES_E2E_SBX_INITRD");

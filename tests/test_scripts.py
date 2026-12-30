@@ -1,23 +1,16 @@
 from __future__ import annotations
 
-# Script-contract tests for the remaining host/guest shell scripts:
+# Script-contract tests for the host/guest shell scripts:
 #
 #   lib/fegies-ci-nix-push-hook.sh     guest post-build-hook push contract
-#                                      (WORKSTREAM B)
 #   lib/fegies-ci-nested-kvm-check.sh  host nested-KVM boot oneshot decision table
 #
-# The old host-side scripts — lib/fegies-ci-register.sh, lib/fegies-ci-boot.sh
-# and lib/fegies-ci-prune.sh — were replaced by the Rust crate
-# lib/fegies-ci-dispatch (`fegies-ci-run` per-job launcher, `fegies-ci-dispatch`
-# org jobs-list dispatcher loop). Their contract tests (register/prune/ledger,
-# repo-scoped registration, attic seed/mint shape, orphan pruning) now live in
-# the crate's own unit/integration tests (lib/fegies-ci-dispatch/tests/*.rs,
-# run via `cargo test` / the flake's package build) and against the mock in
-# tests/test_rest.py for the mock's jobs/repos endpoints.
+# The Rust crate lib/fegies-ci-dispatch (`fegies-ci-run` launcher,
+# `fegies-ci-dispatch` dispatcher loop) has its own contract tests in
+# lib/fegies-ci-dispatch/tests/*.rs; the mock's REST endpoints are covered in
+# tests/test_rest.py.
 #
-# When a script is not in tree, its tests SKIP with "lib/fegies-ci-*.sh not in
-# tree yet" (the suite still passes here, and runs fully where the whole tree
-# is checked out - CI). When present, each script is executed as a subprocess
+# Each script is executed as a subprocess
 # (`bash <script>`) with os.environ["PATH"] passed through: the devShell /
 # nix flake check environment guarantees the tools on PATH, everything else
 # comes from the sandbox environment.

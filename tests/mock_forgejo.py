@@ -138,7 +138,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 FORGEJO_VERSION = "15.0.12"
 
 # Self-reported runner version in ActionRunner["version"]
-# (forgejo-runner v13.3.0 is what nixos-26.11 ships, docs/PLAN.md §7).
+# (forgejo-runner v13.3.0, what nixos-26.11 ships).
 RUNNER_VERSION = "13.3.0"
 
 DEFAULT_TOKEN = "fegies-test-token"
