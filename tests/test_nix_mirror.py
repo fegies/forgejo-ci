@@ -23,6 +23,10 @@ from __future__ import annotations
 #   * unknown paths pass through UNCACHED (origin re-hit every time)
 #   * the mirror forwards the upstream Host and strips Accept-Encoding
 #     (so a gzip-asking client can't poison the cache for nix)
+#   * non-GET/HEAD methods (POST/PUT/DELETE) are rejected by nginx and
+#     never reach the origin (`limit_except GET HEAD { deny all; }`)
+#   * error logging is conditional (`map $status` + `access_log ... if=`):
+#     2xx/3xx cache traffic silent, 4xx/5xx journal-logged
 #
 # Config resolution (zero nix dependency on the env path):
 #   1. FEGIES_NIX_MIRROR_* env vars — set by `checks.nix-mirror-runtime`
@@ -102,11 +106,12 @@ class _StubOriginHandler(BaseHTTPRequestHandler):
     def log_message(self, *args, **kwargs) -> None:  # keep the output clean
         pass
 
-    def do_GET(self) -> None:
+    def _record_and_answer(self) -> None:
         stub = self.server.stub
         fixture = _FIXTURES.get(self.path)
         with stub.lock:
             stub.counts[self.path] = stub.counts.get(self.path, 0) + 1
+            stub.methods.append((self.command, self.path))
             stub.first_headers.setdefault(
                 self.path,
                 {k.lower(): v for k, v in self.headers.items()})
@@ -119,6 +124,21 @@ class _StubOriginHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self._record_and_answer()
+
+    def do_HEAD(self) -> None:
+        self._record_and_answer()
+
+    def do_POST(self) -> None:
+        self._record_and_answer()
+
+    def do_PUT(self) -> None:
+        self._record_and_answer()
+
+    def do_DELETE(self) -> None:
+        self._record_and_answer()
 
 
 _FIXTURES = {
@@ -136,6 +156,7 @@ class _StubOrigin:
         self.port = port
         self.lock = threading.Lock()
         self.counts: dict[str, int] = {}
+        self.methods: list[tuple[str, str]] = []
         self.first_headers: dict[str, dict[str, str]] = {}
         self.httpd = ThreadingHTTPServer((HOST, port), _StubOriginHandler)
         self.httpd.stub = self
@@ -368,6 +389,14 @@ class MirrorRuntimeSuite(unittest.TestCase):
         # directive (it warns/ignores under an unprivileged master).
         self.assertIsNone(re.search(r"(?m)^\s*user\s", text),
                           "config must not contain a `user` directive")
+        # Abuse hardening: read-only proxy (GET/HEAD only on every proxying
+        # location) and conditional error logging (2xx/3xx silent, the rest
+        # journal-logged) so runaway loops are observable without request spam.
+        self.assertIn("limit_except GET HEAD {", text)
+        self.assertIn("map $status $fegies_log_error", text)
+        self.assertIn("access_log stderr fegies_error if=$fegies_log_error;",
+                      text)
+        self.assertNotIn("access_log off;", text)
 
     # -- runtime behavior ---------------------------------------------------- #
 
@@ -447,6 +476,27 @@ class MirrorRuntimeSuite(unittest.TestCase):
             status, _, _ = self._get(_PASSTHROUGH)
             self.assertEqual(status, 404)
         self.assertEqual(self.stub.requests(_PASSTHROUGH), 2)
+
+    def test_non_get_methods_rejected(self) -> None:
+        """`limit_except GET HEAD { deny all; }` keeps the mirror read-only:
+        a POST/PUT/DELETE to any proxying location never reaches the origin
+        (nginx answers 403/405 itself)."""
+        for method in ("POST", "PUT", "DELETE"):
+            for path in (_PASSTHROUGH, _POSITIVE):
+                conn = http.client.HTTPConnection(
+                    HOST, self.ctx["mirror_port"], timeout=REQUEST_TIMEOUT)
+                try:
+                    conn.request(method, path, body=b"x")
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertIn(resp.status, (403, 405),
+                                  f"{method} {path} answered {resp.status}")
+                finally:
+                    conn.close()
+        # The origin never saw any of those methods.
+        bad = [m for m in self.stub.methods
+               if m[0] != "GET" and m[1] in (_PASSTHROUGH, _POSITIVE)]
+        self.assertEqual(bad, [], f"non-GET reached the origin: {bad}")
 
     def test_upstream_request_shape(self) -> None:
         """The origin sees the configured upstream Host and no

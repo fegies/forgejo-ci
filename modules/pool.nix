@@ -573,7 +573,7 @@ in
       description = "Fegies CI on-demand runner dispatcher (org jobs list → fegies-ci-pool@ instances)";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
-      after = [ "network-online.target" ]
+      after = [ "network-online.target" "dbus.socket" ]
         ++ lib.optionals nestedKvmEnabled [
           "fegies-ci-nested-kvm-check.service"
         ];
@@ -585,15 +585,21 @@ in
       # over the system bus (D-Bus StartUnit/StopUnit, granted by the polkit
       # rule below).
       unitConfig = {
-        # Long-running poll loop: never wedge on a start limit.
-        StartLimitIntervalSec = 0;
+        # Bounded crash-loop backstop: a fatal config/credential error must
+        # not turn Restart= into an endless restart every 10 s that spams
+        # the journal and hides the failure. 5 starts in 5 min trips the
+        # limit and leaves the unit failed for the operator to inspect;
+        # normal single crashes (>=10 s RestartSec) stay well below it.
+        StartLimitIntervalSec = 300;
+        StartLimitBurst = 5;
       };
 
       serviceConfig = {
         Type = "simple";
         ExecStart = "${dispatchPkg}/bin/fegies-ci-dispatch --config ${dispatchConfigFile}";
-        # Restart on any exit; the loop is the retry policy.
-        Restart = "always";
+        # Restart on failure only (clean exits are not retry-looped); the
+        # unit's StartLimit* caps a tight crash loop at 5 starts / 5 min.
+        Restart = "on-failure";
         RestartSec = "10s";
         User = "fegies-ci-pool";
         Group = "fegies-ci-pool";
@@ -640,6 +646,13 @@ in
       description = "Fegies CI runner VMs (host-wide memory ceiling backstop)";
       sliceConfig = {
         MemoryMax = if cfg.vmsMemoryMax != null then cfg.vmsMemoryMax else "${toString sliceMemoryMaxMiB}M";
+        # Resource accounting for the slice (cheap, always on) so `systemd-cgtop`
+        # / `systemctl status fegies-ci-vms.slice` show the VM fleet's CPU and
+        # task counts. CPUMax/CPUQuota is deliberately NOT set: the VM CPU
+        # quota is a per-deployment choice (cpus × slots ≤ cores − 2 is
+        # documented sizing in docs/PRODUCTION.md §3, not enforced here).
+        CPUAccounting = true;
+        TasksAccounting = true;
       };
     };
 
@@ -649,7 +662,9 @@ in
     # StopUnit with the action details holding `unit` (the full unit name,
     # e.g. fegies-ci-pool@repo.handle.service) and `verb` (start/stop). The
     # rule allows ONLY subject.user == fegies-ci-pool, ONLY manage-units,
-    # ONLY units starting with `fegies-ci-pool@`, and ONLY start/stop verbs.
+    # ONLY units matching `^fegies-ci-pool@[a-zA-Z0-9_.-]+\.service$` (a
+    # concrete instance, never the bare template `fegies-ci-pool@.service`),
+    # and ONLY start/stop verbs.
     # Everything else falls through to the default polkit policy/decisions
     # (rule returns undefined = abstain, never an explicit deny).
     security.polkit.enable = true;
@@ -661,7 +676,12 @@ in
         if (subject.user !== "fegies-ci-pool") return;
         var unit = action.lookup("unit");
         var verb = action.lookup("verb");
-        if (!unit || unit.indexOf("fegies-ci-pool@") !== 0) return;
+        // Tight match: exactly `fegies-ci-pool@<instance>.service` with at
+        // least one instance-name character (rejects the bare template
+        // `fegies-ci-pool@.service`, a second `@` (`foo@bar`), whitespace,
+        // and any non-`.service` suffix). Instance chars are
+        // [a-zA-Z0-9_.-] so dotted `repo.handle` names still pass.
+        if (!unit || !/^fegies-ci-pool@[a-zA-Z0-9_.-]+\.service$/.test(unit)) return;
         if (verb !== "start" && verb !== "stop") return;
         return polkit.Result.YES;
       });

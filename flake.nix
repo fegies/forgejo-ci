@@ -827,6 +827,12 @@
             grep -q "max_size=77M" "$registryConfig"
             grep -q "listen 127.0.0.1:4130;" "$registryConfig"
             grep -q "location = /flake-registry.json" "$registryConfig"
+            # abuse hardening: GET/HEAD-only proxying + conditional error
+            # logging (2xx/3xx silent, 4xx/5xx journal-logged)
+            grep -q "limit_except GET HEAD {" "$plainConfig"
+            grep -q "limit_except GET HEAD {" "$registryConfig"
+            grep -q "map \$status \$fegies_log_error" "$plainConfig"
+            grep -q 'access_log stderr fegies_error if=\$fegies_log_error;' "$plainConfig"
             touch $out
           '';
 
