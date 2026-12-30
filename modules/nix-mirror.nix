@@ -413,9 +413,11 @@ in
     (mkIf cfg.enable {
       assertions = [
         {
-          assertion = (builtins.match "[0-9]+[kKmMgGtT]?" cfg.maxCacheSize) != null;
-          message = "fegies.ci.nixMirror.maxCacheSize must be a plain number, "
-            + "optionally suffixed k/m/g/t (nginx accepts `100G`), got: "
+          assertion =
+            (builtins.match "[0-9]+[kKmMgGtT]?" cfg.maxCacheSize) != null
+            && builtins.match "0+[kKmMgGtT]?" cfg.maxCacheSize == null;
+          message = "fegies.ci.nixMirror.maxCacheSize must be a plain non-zero "
+            + "number, optionally suffixed k/m/g/t (nginx accepts `100G`), got: "
             + cfg.maxCacheSize;
         }
         {

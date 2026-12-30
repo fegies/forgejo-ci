@@ -424,9 +424,10 @@ pub struct RegisterResponse {
 pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<String>> {
     let append = std::fs::read_to_string(&cfg.image.kernel_params)
         .with_context(|| format!("cannot read kernel params {}", cfg.image.kernel_params.display()))?;
-    // The shell script uses "$(cat …)" which strips trailing newlines.
-    let append = append.trim_end_matches('\n');
-    // Also strip trailing \r if CRLF? Shell strips newlines only; keep parity.
+    // The shell script uses "$(cat …)" which strips trailing newlines. Also
+    // strip trailing `\r` so a CRLF-terminated kernel-params file does not
+    // hand the kernel a stray `\r` on the cmdline.
+    let append = append.trim_end_matches(['\n', '\r']);
 
     let upper = job_dir.join("upper.raw");
     let tmp = job_dir.join("tmp.raw");
@@ -558,11 +559,18 @@ pub fn read_credential_trimmed(credentials_dir: &Path, name: &str) -> Result<Str
     Ok(trimmed)
 }
 
-/// Read credential file raw, byte-for-byte (no trimming).
+/// Read credential file raw, byte-for-byte (no trimming). Rejects content
+/// that is empty or whitespace-only so an empty file (e.g. a truncated
+/// cache-secret) never silently propagates an empty credential. Non-empty
+/// values are returned verbatim (trailing newlines included).
 pub fn read_credential_raw(credentials_dir: &Path, name: &str) -> Result<String> {
     let path = credentials_dir.join(name);
-    std::fs::read_to_string(&path)
-        .with_context(|| format!("credential file {} is not readable", path.display()))
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("credential file {} is not readable", path.display()))?;
+    if raw.trim().is_empty() {
+        bail!("credential in {} is empty after whitespace trimming", path.display());
+    }
+    Ok(raw)
 }
 
 /// Whole-request timeout for the launcher's HTTP client: a hung TCP/TLS

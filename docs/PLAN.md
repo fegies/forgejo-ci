@@ -347,8 +347,9 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
 2026-12-12/13 facts retained below):
 
 - **Rust crate `lib/fegies-ci-dispatch`** (`fegies-ci-run` launcher +
-  `fegies-ci-dispatch` dispatcher): **39 dispatcher + 20 launcher unit/
-  integration tests** green (`cargo test` / flake package build) — label
+  `fegies-ci-dispatch` dispatcher): **46 dispatcher + 25 launcher unit/
+  integration tests** green (`cargo test --offline` from `nix develop`; cargo
+  and rustc are in the devShell) — label
   matching, dedupe by handle, admission caps (per-repo / global / memory),
   stale claim timeout, signal debounce, repo-map miss, orphan/disk sweep,
   job.json parsing (incl. `mkfs` default/`null`), registration, seed, raw
@@ -375,7 +376,10 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
     `fegies-ci-pool@` (`ExecStart = fegies-ci-run %i`, no `Restart`,
     `RuntimeMaxSec = 2h30m`, `MemoryMax = memory + 512M`, `Slice =
     fegies-ci-vms.slice`, org-scoped `runner-token`/`cache-secret`
-    credentials, no per-repo `runner-token-<repo>`), dispatcher unit
+    credentials, no per-repo `runner-token-<repo>`, same hardened
+    `serviceConfig` family as the dispatcher incl. `MemoryDenyWriteExecute`,
+    `ProtectKernel*`, `LockPersonality`, `RestrictSUIDSGID`/`RestrictRealtime`),
+    dispatcher unit
     `fegies-ci-pool-dispatch` (wantedBy multi-user.target, hardened,
     `MemoryMax = 64M`, `fegies-ci-dispatch-token` credential),
     `fegies-ci-vms.slice`, polkit rule; no `fegies-ci-prune` /
@@ -430,7 +434,7 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
     the runner unit's ExecStartPre (never in its ExecStart), and the runner
     script is handle-aware (`one-job --handle "$HANDLE" --wait --config`,
     legacy `--wait` fallback when the seed has no handle).
-- **44 unittest green, 1 environmental skip** (45 collected;
+- **46 unittest green, 1 environmental skip** (47 collected;
   `nix develop -c python3 -m unittest discover -s tests -v`): the stdlib-only
   mock of the Forgejo v15.0.12 Actions API (**jobs list** labels superset +
   `:backend` strip, `null` empty, repo map `/orgs/{org}/repos`, `/_inspect/*

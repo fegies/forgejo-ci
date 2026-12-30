@@ -6,8 +6,9 @@ VM per build job**, host-managed, with a controlled, repo-scoped build cache.
 - Design rationale and rollout plan: [`docs/PLAN.md`](docs/PLAN.md)
 - based on **stable nixpkgs** (`nixos-26.11`)
 - status (2026-12-30): on-demand pool (dispatcher + per-job VM instances via
-  the Rust launcher), `nix flake check` green (12 checks), 45 python unit tests
-  (44 green, 1 environmental skip) + Rust crate tests (39 + 20), and the e2e
+  the Rust launcher), `nix flake check` green (12 checks), 47 python unit tests
+  (46 green, 1 environmental skip) + Rust crate tests (46 dispatcher + 25
+  launcher, both green), and the e2e
   harness **green** (`nix run .#e2e`, real KVM direct-kernel boot of the runner
   image against a mock Forgejo incl. a dispatch leg — first poll ~6.6 s after
   kernel start, ~77 s wall; was ~11.9 s before the boot-speed changes; see
@@ -88,10 +89,17 @@ nix flake check        # 12 checks: host-config-wiring, secrets-wiring, pool-def
                        # pool-autostart-wiring, pool-repo-scoping, direct-kernel-wiring,
                        # ci-vm-stage2-kernel-free, ci-vm-nested-kvm-guest, nested-kvm-host-wiring,
                        # atticd-roundtrip, nix-mirror-nginx-t, nix-mirror-runtime
-nix develop -c python3 -m unittest discover -s tests -v  # 45 tests: 44 green, 1 environmental skip (atticd round-trip, opt-in)
-nix build .#fegies-ci-dispatch && (cd lib/fegies-ci-dispatch && cargo test)  # Rust: 39 dispatcher + 20 launcher tests
+nix develop -c python3 -m unittest discover -s tests -v  # 47 tests: 46 green, 1 environmental skip (atticd round-trip, opt-in)
+nix develop -c bash -c 'cd lib/fegies-ci-dispatch && cargo test --offline'  # Rust: 46 dispatcher + 25 launcher tests, all green (cargo/rustc in devShell)
 nix run .#e2e          # e2e harness — real KVM direct-kernel boot + dispatch leg (expects /dev/kvm)
 ```
+
+The pool slot template `fegies-ci-pool@` carries the same hardened
+`serviceConfig` family as the dispatcher (`ProtectKernel*`,
+`ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictSUIDSGID`,
+`LockPersonality`, `RestrictRealtime`, `MemoryDenyWriteExecute`,
+`NoNewPrivileges`, `CapabilityBoundingSet=""`, `UMask=0077`; `PrivateUsers`,
+`PrivateDevices`, syscall filters off — see `docs/PRODUCTION.md §2`).
 
 `tests/` mocks the Forgejo v15.0.12 Actions API (runners, org jobs list, org
 repos) and exercises the mock contracts, the push hook, the nested-KVM check

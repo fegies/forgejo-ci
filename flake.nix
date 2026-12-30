@@ -130,6 +130,8 @@
           util-linux
           e2fsprogs
           git
+          cargo
+          rustc
         ];
       };
 

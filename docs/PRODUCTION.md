@@ -80,6 +80,16 @@ and the read-only dispatch token never enter a VM.
   `PrivateDevices=`-style hardening on top by hand. The host kernel config
   otherwise stays unchanged (KVM + nested virt, kvm group membership for
   `fegies-ci-pool`).
+- The slot template's `serviceConfig` carries the same hardened family as the
+  dispatcher: `NoNewPrivileges`, `ProtectHome`, `ProtectSystem=strict`,
+  `ProtectKernelTunables`/`ProtectKernelModules`/`ProtectKernelLogs`,
+  `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `PrivateTmp`,
+  `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`,
+  `MemoryDenyWriteExecute` (safe: `fegies-ci-run`, `mkfs.ext4` and the
+  atticadm wrapper have no JIT; QEMU is a separate `exec`'d process),
+  `CapabilityBoundingSet=""` and `UMask=0077`, `ReadWritePaths` limited to
+  the pool state dir (plus `StateDirectory`); `PrivateUsers` is
+  deliberately off (KVM chardev ownership under it is unproven).
 
 ## 3. Sizing
 

@@ -800,6 +800,60 @@ fn recently_started_entries_expire_after_ttl() {
 }
 
 #[test]
+fn config_validate_forgejo_url_and_org() {
+    // forgejoUrl: https:// always ok; plain http:// only for loopback hosts
+    // (127.0.0.1 / localhost / [::1], with or without port) — the tokens
+    // would otherwise travel in clear text.
+    let with_url = |url: &str| {
+        let base = config_json("");
+        let t = base.replace(
+            r#""forgejoUrl": "http://127.0.0.1:1""#,
+            &format!(r#""forgejoUrl": "{url}""#),
+        );
+        serde_json::from_str::<DispatchConfigFile>(&t).unwrap().validate()
+    };
+    for ok in [
+        "https://gitea.fegies.me",
+        "https://gitea.fegies.me:8443",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1",
+        "http://localhost:3000",
+        "http://[::1]:3000",
+        "http://[::1]",
+    ] {
+        assert!(with_url(ok).is_ok(), "expected valid forgejoUrl {ok}");
+    }
+    for bad in [
+        "http://gitea.fegies.me",
+        "http://10.0.2.2:3000",
+        "ftp://gitea.fegies.me",
+        "gitea.fegies.me",
+        "https://",
+    ] {
+        assert!(with_url(bad).is_err(), "expected invalid forgejoUrl {bad}");
+    }
+
+    // org: interpolated into /api/v1/orgs/{org}/… URLs → [A-Za-z0-9._-]+.
+    // Set on the parsed struct (both top-level org and jobTemplate.org) so
+    // the JSON document is never corrupted by quotes/slashes and the
+    // org/jobTemplate.org consistency check does not mask the charset check
+    // under test.
+    let with_org = |org: &str| {
+        let mut cfg: DispatchConfigFile =
+            serde_json::from_str(&config_json("")).unwrap();
+        cfg.org = org.to_string();
+        cfg.job_template.org = org.to_string();
+        cfg.validate()
+    };
+    for ok in ["fegies", "my_org-1.2"] {
+        assert!(with_org(ok).is_ok(), "expected valid org {ok}");
+    }
+    for bad in ["fe gies", "fe/gies", "fe\"gies", "fe'gies", ""] {
+        assert!(with_org(bad).is_err(), "expected invalid org {bad}");
+    }
+}
+
+#[test]
 fn config_validate_rejects_disk_grace_not_above_claim_timeout() {
     for (claim, grace, ok) in [(60u64, 120u64, true), (60, 61, true), (60, 60, false), (61, 60, false)] {
         let txt = config_json(&format!(
@@ -1526,6 +1580,46 @@ fn disk_sweep_validates_instance_names_and_skips_symlinks() {
     assert!(!is_valid_job_instance("alpha."));
     // Symlink target untouched by a scan.
     assert!(outside.join("keep").exists());
+}
+
+#[test]
+fn remove_job_dir_skips_symlink_leaf_and_never_traverses() {
+    let state = tmpdir("rmjobdir");
+    let jobs = state.join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+
+    // Real stale job dir: removed with its contents.
+    let real = jobs.join("alpha.old");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    std::fs::write(real.join("sub/f"), "x").unwrap();
+    remove_job_dir_if_real(&state, "alpha.old").unwrap();
+    assert!(!real.exists());
+
+    // Leaf is a symlink to an outside dir: skipped, target untouched.
+    let outside = state.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside, jobs.join("alpha.link")).unwrap();
+    let _ = remove_job_dir_if_real(&state, "alpha.link");
+    assert!(outside.join("keep").exists());
+    assert!(std::fs::symlink_metadata(jobs.join("alpha.link")).is_ok());
+
+    // A symlink *inside* a real job dir: the dir is removed, the link target
+    // is never traversed/removed.
+    let real2 = jobs.join("alpha.old2");
+    std::fs::create_dir_all(&real2).unwrap();
+    std::os::unix::fs::symlink(&outside, real2.join("evil")).unwrap();
+    remove_job_dir_if_real(&state, "alpha.old2").unwrap();
+    assert!(!real2.exists());
+    assert!(outside.join("keep").exists());
+
+    // Invalid instance names are refused before any removal.
+    assert!(remove_job_dir_if_real(&state, "../outside").is_err());
+    assert!(remove_job_dir_if_real(&state, "no-dot").is_err());
+    assert!(outside.join("keep").exists());
+
+    // Missing dir is a no-op.
+    remove_job_dir_if_real(&state, "beta.gone").unwrap();
 }
 
 #[test]
