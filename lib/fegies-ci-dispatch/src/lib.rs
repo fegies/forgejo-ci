@@ -24,7 +24,7 @@ pub const DEFAULT_REPO_DISK_SIZE: &str = "8G";
 pub const DEFAULT_QEMU: &str = "qemu-system-x86_64";
 pub const DEFAULT_MKFS: &str = "mkfs.ext4";
 pub const DEFAULT_NIC: &str = "user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15";
-pub const DEFAULT_ATTIC_VALIDITY: &str = "9h";
+pub const DEFAULT_ATTIC_VALIDITY: &str = "9060s";
 pub const DEFAULT_ATTIC_KEY_FILE: &str = "/var/lib/fegies-attic/cache-keys";
 pub const DEFAULT_ATTIC_ADM: &str = "atticd-atticadm";
 pub const DEFAULT_STATEDIR: &str = "/var/lib/fegies-ci-pool";

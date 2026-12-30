@@ -98,7 +98,8 @@ host (bare metal NixOS, /dev/kvm)
 │              POST /api/v1/orgs/fegies/actions/runners
 │              {"name":"fegies-ci-<repo>-<handle>","ephemeral":true}
 │              and mint the job's attic push token (atticd-atticadm
-│              make-token --sub fegies-ci-<repo>-<handle> --validity 9h
+│              make-token --sub fegies-ci-<repo>-<handle> --validity
+│              <runtimeMaxSec + 60s>
 │              --pull <repo-cache> --push <repo-cache> — no create/configure/
 │              delete grants)
 │           3. write seed.json (0600, incl. the job handle) + create three
@@ -204,7 +205,8 @@ The one-paragraph summary:
   RS256 signing key) never enter a job VM.
 - The fw_cfg seed is readable by the guest for the VM's whole lifetime and
   carries the single-use ephemeral runner token, the shared cache HMAC
-  secret and (when attic is on) the 9 h repo-scoped attic push token. The
+  secret and (when attic is on) the runtimeMaxSec+60s repo-scoped attic push
+  token. The
   runner token is dead after its one job; the attic token is pattern-scoped
   to that repo's cache; the cache HMAC secret is the one cross-repo
   capability (rotate on suspected compromise).
@@ -244,9 +246,8 @@ The one-paragraph summary:
   ephemeral runners with no live unit/job dir (and removes stale job dirs
   after `diskGrace`), soft-failing on API errors; 404 counts as success. No
   ledger, no prune/reset timers.
-- **Attic tokens are 9 h, minted per launch**: validity exceeds the 2h30m
-  `RuntimeMaxSec` by assertion, so a job's token outlives its residency by at
-  most ~6.5 h — scoped to one repo's cache.
+- **Attic tokens are minted per launch, valid for `runtimeMaxSec` + 60 s**:
+  the token outlives the slot unit by only 60 s — scoped to one repo's cache.
 - **Raw sparse disks**: per-job disks are `set_len` sparse raw files in
   `/var/lib/fegies-ci-pool/jobs/<instance>/` (removed by the sweep); no
   qcow2/`qemu-img` and no `discard=unmap`; the three per-job drives ride

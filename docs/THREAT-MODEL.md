@@ -72,7 +72,7 @@ needs:
 | Attic RS256 signing key | **No** — never enters a VM | Readable by the `fegies-ci-pool` user on the host (0440); host compromise can mint any cache token |
 | Ephemeral runner UUID/token | **Yes** — in the seed | Server-enforced single-use; dead after the job |
 | Cache HMAC secret | **Yes** — in the seed | A malicious job can forge cache requests for any repo until the secret is rotated — the one cross-repo capability |
-| Attic push token | **Yes** — in the seed | Pattern-scoped (pull+push only, no create/configure/delete) to that repo's cache; 9 h TTL; dies with the job (RuntimeMaxSec 2h30m) |
+| Attic push token | **Yes** — in the seed | Pattern-scoped (pull+push only, no create/configure/delete) to that repo's cache; TTL `runtimeMaxSec` + 60 s; dies with the job (RuntimeMaxSec 2h30m) |
 | Guest store image | Read-only, public | Contains only build inputs (kernel-free stage-2 tree); never secrets |
 | Nix mirror cache | Public | Signed byte passthrough of `cache.nixos.org`; no secrets, no keys; guests verify signatures |
 
@@ -95,9 +95,9 @@ Use the VM's root privileges inside its own guest.
 - **Runner token is single-use.** The Forgejo server de-registers the
   ephemeral runner after the one job; a stolen token is worthless.
 - **Attic token is scoped and short-lived.** `atticd-atticadm make-token
-  --pull <repo> --push <repo>` (no create/configure/destroy grants). Its 9 h
-  validity outlives the 2h30m `RuntimeMaxSec` by assertion; a token cannot
-  affect another repo's cache.
+  --pull <repo> --push <repo>` (no create/configure/destroy grants). Its
+  validity is `runtimeMaxSec` + 60 s, so it outlives the slot unit by a minute
+  only; a token cannot affect another repo's cache.
 - **Cache HMAC secret is the cross-repo capability.** Accepted residual: it
   is shared by design so every in-VM cache proxy can talk to the host cache
   server. Rotate on any suspected job compromise (`PRODUCTION.md` §5) and in
@@ -119,7 +119,7 @@ Use the VM's root privileges inside its own guest.
 ### 4.2 A malicious fork PR / untrusted contributor
 
 A fork-PR job runs in a disposable VM exactly like any other job. It can
-poison **only its own repository's** attic cache (≤ 9 h, the token validity;
+poison **only its own repository's** attic cache (≤ `runtimeMaxSec` + 60 s, the token validity;
 the cache is public and repo-scoped) and forge cache requests for the
 repositories the HMAC secret covers. It cannot read other repos' secrets,
 cannot touch the host, cannot reach non-loopback services on the host, and
@@ -150,8 +150,9 @@ validates every path it consumes and never runs a shell:
 ### 4.4 Cross-module misconfiguration
 
 The flake asserts the invariants that would otherwise fail silently:
-`runtimeMaxSec` below the attic token validity (systemd duration syntax),
-`atticServerUrl`/`cacheServerUrl` ports matching the services, `nixMirror.port
+`runtimeMaxSec` parses as a systemd duration (the attic token validity is
+derived as `runtimeMaxSec` + 60 s), `atticServerUrl`/`cacheServerUrl` ports
+matching the services, `nixMirror.port
 == 4129` when the default runner image is used, `maxCacheSize` non-zero, and
 `secrets.enable` consumer paths equal to the generated ones.
 
@@ -194,7 +195,7 @@ The flake asserts the invariants that would otherwise fail silently:
 | Residual | Why accepted | Operator action |
 | --- | --- | --- |
 | Cache HMAC secret readable by every job (cross-repo cache forgery until rotation) | The in-VM cache proxy needs it; the shared secret is the design | Rotate on suspected compromise; reject PRs from untrusted forks if cross-repo cache integrity matters |
-| 9 h attic push token readable by the job, valid up to ~6.5 h after `RuntimeMaxSec` | The job's nix must push outputs; pattern scope limits it to one repo's cache | Poisoned cache entries are repo-owned and expire; TTL bounds the window |
+| attic push token readable by the job, valid up to ~60 s after `RuntimeMaxSec` | The job's nix must push outputs; pattern scope limits it to one repo's cache | Poisoned cache entries are repo-owned and expire; TTL bounds the window |
 | Attic RS256 key readable by host `fegies-ci-pool` user | The slot unit's `atticd-atticadm` wrapper runs as that user | Treat host compromise as total; rotate the key |
 | Kernel-free store (not a complete closure) | Kernel/initrd are excluded from the stage-2 squashfs by design | Never run `nix-store --verify` inside a job VM |
 | No per-IP `limit_req` on the mirror | All guests share the slirp NAT source address; a per-IP bucket would throttle the whole fleet | Throttle a runaway guest job at its source |

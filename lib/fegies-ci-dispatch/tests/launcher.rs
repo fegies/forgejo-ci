@@ -39,7 +39,7 @@ const FIXTURE_JOB: &str = r#"{
     "cache": "projectMercury",
     "keyFile": "/var/lib/fegies-attic/cache-keys",
     "adm": "atticd-atticadm",
-    "validity": "9h"
+    "validity": "9060s"
   }
 }"#;
 
@@ -56,7 +56,7 @@ fn job_json_parses_and_defaults() {
     assert_eq!(cfg.memory, 2048);
     assert_eq!(cfg.qemu, "qemu-system-x86_64");
     assert_eq!(cfg.mkfs.as_deref(), Some("/nix/store/eee-e2fsprogs/bin/mkfs.ext4"));
-    assert_eq!(cfg.attic.as_ref().unwrap().validity, "9h");
+    assert_eq!(cfg.attic.as_ref().unwrap().validity, "9060s");
 
     // Minimal job.json: defaults apply.
     let minimal = r#"{
@@ -97,7 +97,7 @@ fn attic_config_defaults_and_url() {
     let a = c.attic.unwrap();
     assert_eq!(a.cache_name("abc"), "abc");
     assert_eq!(a.nix_cache_url("abc"), "http://10.0.2.2:4130/abc");
-    assert_eq!(a.validity, "9h");
+    assert_eq!(a.validity, "9060s");
     assert_eq!(a.adm, "atticd-atticadm");
     assert_eq!(a.key_file, PathBuf::from("/var/lib/fegies-attic/cache-keys"));
 }

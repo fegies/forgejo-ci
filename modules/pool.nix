@@ -165,10 +165,17 @@ let
   # job.json, seed.json, upper.raw, tmp.raw, repo.raw, ga.sock, monitor.sock.
   statedir = "/var/lib/fegies-ci-pool";
 
-  # Validity of the per-job attic push token, set in `jobTemplate.attic` and
-  # compared against `runtimeMaxSec` by the assertion in `config`. One binding
-  # so the token lifetime and the invariant check can never drift.
-  atticTokenValidity = "9h";
+  # Slack added to the slot unit's RuntimeMaxSec for the per-job attic push
+  # token validity: the token is minted at launch (before QEMU starts) and
+  # only has to outlive the unit by a small margin.
+  atticTokenMarginSecs = 60;
+
+  # Validity of the per-job attic push token, set in `jobTemplate.attic`:
+  # slot unit lifetime (`runtimeMaxSec`) + 60 s. Built from the parsed
+  # runtimeMaxSec seconds so the token lifetime and the slot cap cannot drift.
+  runtimeMaxSecs = parseDurationOrNull cfg.runtimeMaxSec;
+  atticTokenValidity =
+    if runtimeMaxSecs == null then "invalid" else "${toString (runtimeMaxSecs + atticTokenMarginSecs)}s";
 
   # ── Duration parsing for `runtimeMaxSec` ────────────────────────────────
   # systemd's `RuntimeMaxSec=` accepts a timespan; the assertion below needs
@@ -576,9 +583,9 @@ in
         Parsed as a systemd-style duration: integer terms with units
         `w`/`d`/`h`/`m`/`s` (optional whitespace between terms, summed; a
         bare integer is seconds), e.g. `"2h30m"`, `"1h 30m"`, `"90m"`,
-        `"540"`. A malformed value fails an assertion; when the attic cache is
-        enabled the duration must also be below the per-job token validity
-        (`${atticTokenValidity}`), asserted in seconds.
+        `"540"`. A malformed value fails an assertion. The per-job attic push
+        token validity is `runtimeMaxSec` + 60 s, so the token outlives the
+        slot unit by a small margin.
       '';
     };
 
@@ -601,32 +608,16 @@ in
         assertion = cfg.repos != [ ];
         message = "fegies.ci.pool.repos is empty — configure at least one {name, slots} entry.";
       }
-      # Invariant: the per-job attic push token (validity `atticTokenValidity`,
-      # used by both `jobTemplate.attic.validity` and this assertion) must
-      # outlive the slot unit's RuntimeMaxSec. Both sides are parsed to
-      # seconds (systemd-style w/d/h/m/s compound durations; see
-      # `parseDuration` above) and compared numerically so `"540m"`,
-      # `"9h0m0s"`, `"1d"`, `"2h30m"` etc. all compare correctly. The validity
-      # check is skipped when the attic cache is disabled (no token is minted
-      # then), but a malformed runtimeMaxSec is reported either way:
-      # `parseDurationOrNull` turns the parser's throw into null so this
-      # becomes a normal failed assertion with a clear message instead of an
-      # eval-time abort.
+      # `runtimeMaxSec` must parse as a systemd duration; the per-job attic
+      # push token validity is derived from it (`runtimeMaxSec` + 60 s, see
+      # `atticTokenValidity` above).
       {
-        assertion =
-          let
-            runtimeSecs = parseDurationOrNull cfg.runtimeMaxSec;
-          in
-          runtimeSecs != null
-          && (!atticEnabled || parseDuration atticTokenValidity > runtimeSecs);
+        assertion = runtimeMaxSecs != null;
         message =
-          let
-            runtimeSecs = parseDurationOrNull cfg.runtimeMaxSec;
-          in
-          if runtimeSecs == null then
+          if runtimeMaxSecs == null then
             "fegies.ci.pool.runtimeMaxSec (${builtins.toJSON cfg.runtimeMaxSec}) is not a valid duration: expected integer terms with units w/d/h/m/s and optional whitespace (e.g. \"2h30m\", \"90m\", \"1d\", \"540\")"
           else
-            "fegies.ci.pool.runtimeMaxSec (${cfg.runtimeMaxSec} = ${toString runtimeSecs}s) must be below the ${atticTokenValidity} attic token validity (${toString (parseDuration atticTokenValidity)}s)";
+            "";
       }
       # Disk sizes: type regex ensures `<digits>[KMG T]?`; also require > 0
       # (all-zero digit run is rejected by the launcher's parse_size).

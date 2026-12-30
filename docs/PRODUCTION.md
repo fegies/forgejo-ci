@@ -48,7 +48,7 @@ protect, nothing to rotate.
 Host-side files reach units via `LoadCredential` (or the atticd
 `environmentFile`) and never enter a job VM except for the seed fields
 listed in [`THREAT-MODEL.md`](THREAT-MODEL.md): the ephemeral runner
-uuid/token, the cache HMAC secret and the 9 h attic push token. The org
+uuid/token, the cache HMAC secret and the runtimeMaxSec+60s attic push token. The org
 runner token and the read-only dispatch token never enter a VM.
 
 ## 2. Host kernel & KVM
@@ -108,8 +108,8 @@ The slot unit's `MemoryMax` is derived (`pool.memory + 512M`, `MemoryHigh`
 `memory + 256M`) and the slice `MemoryMax` is the sum over slots, so raising
 `fegies.ci.pool.memory` propagates automatically — but the VM must still fit
 inside the unit budget and the unit budget inside the host. The pool's
-`runtimeMaxSec` (default `2h30m`) must stay below the 9h attic token validity
-(asserted by the module) and above the guest job timeout (default 2h).
+`runtimeMaxSec` (default `2h30m`) must stay above the guest job timeout
+(default 2h). The per-job attic push token validity is `runtimeMaxSec` + 60 s.
 
 ## 4. On-call runbook
 
@@ -209,8 +209,8 @@ journalctl -u fegies-ci-secrets-gen -b
   `fegies-ci-dispatch-token`): replace the file contents, then
   `systemctl restart fegies-ci-pool-dispatch`. Never enters a VM.
 - **Attic push tokens: nothing to rotate by hand** — every launch mints a
-  fresh 9 h token (pattern-scoped to that repo's cache; validity asserted >
-  `runtimeMaxSec`); each job's token dies with its unit.
+  fresh `runtimeMaxSec` + 60 s token (pattern-scoped to that repo's cache);
+  each job's token dies with its unit.
 - **atticd RS256 secret** (only on suspected leak — including host
   compromise, since the file is 0440 root:fegies-ci-pool and thus readable by
   the launcher group — rotating invalidates every live attic token):
@@ -236,8 +236,8 @@ journalctl -u fegies-ci-secrets-gen -b
 
 The threat model, per-secret reachability and accepted residuals are in
 [`THREAT-MODEL.md`](THREAT-MODEL.md). In short: the fw_cfg seed (ephemeral
-runner token, cache HMAC secret, 9 h repo-scoped attic push token) is
-readable by the job for the VM's lifetime; the cache HMAC secret is the one
+runner token, cache HMAC secret, runtimeMaxSec+60s repo-scoped attic push
+token) is readable by the job for the VM's lifetime; the cache HMAC secret is the one
 cross-repo capability and the attic RS256 key file is group-readable by
 `fegies-ci-pool` — rotate both on suspected compromise (§5).
 

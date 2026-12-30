@@ -22,8 +22,9 @@ host (bare metal NixOS, /dev/kvm)
  │  └─ fegies-ci-pool@<repo>.<handle>.service   systemd template (no
  │     (started on demand via polkit,           want-links, no autostart;
  │      qemu is PID 1)                          RuntimeMaxSec 2h30m):
- │     fegies-ci-run — registers an EPHEMERAL org runner, mints a 9 h
- │     repo-scoped attic push token, writes seed.json + three raw sparse
+ │     fegies-ci-run — registers an EPHEMERAL org runner, mints a
+ │     repo-scoped attic push token (runtimeMaxSec + 60 s), writes seed.json
+ │     + three raw sparse
  │     disks in /var/lib/fegies-ci-pool/jobs/<repo>.<handle>/, execs QEMU
  │     directly (-kernel/-initrd/-append, read-only squashfs lower, raw
  │     upper/tmp/repo drives, fw_cfg seed, ga+monitor sockets); after the
@@ -62,7 +63,7 @@ Each job VM registers an **ephemeral** Forgejo runner (`ephemeral: true`,
 deleted server-side afterwards — the runner token is worthless after that.
 
 The VM's fw_cfg seed (runner token, cache HMAC secret and — when attic is on —
-the 9 h repo-scoped attic push token) is readable by the job for the VM's
+the repo-scoped attic push token, valid for runtimeMaxSec + 60 s) is readable by the job for the VM's
 whole lifetime; the security model, blast radius and accepted residuals are in
 [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md).
 
@@ -195,7 +196,7 @@ read-only derived values — do not set them.)
 | `maxConcurrent` | null or positive int | `null` | Global cap on concurrently active VM units; `null` ⇒ sum of `repos[].slots`. |
 | `maxLaunchesPerHandle` | positive int | `3` | Per-handle launch retry cap (per dispatcher process). |
 | `dryRun` | bool | `false` | Log dispatcher actions instead of executing them (first-deployment safety valve). |
-| `runtimeMaxSec` | str | `"2h30m"` | Hard per-slot runtime cap (`RuntimeMaxSec` on `fegies-ci-pool@`); must exceed `runnerVm.timeout` and stay below the 9 h attic token validity. |
+| `runtimeMaxSec` | str | `"2h30m"` | Hard per-slot runtime cap (`RuntimeMaxSec` on `fegies-ci-pool@`); must exceed `runnerVm.timeout`. The per-job attic push token validity is `runtimeMaxSec` + 60 s. |
 | `vmsMemoryMax` | null or str | `null` | Hard `MemoryMax` of `fegies-ci-vms.slice`; `null` ⇒ sum over repos of `slots × (memory + 512 MiB)`. Example: `"12G"`. |
 
 ### `fegies.ci.secrets` — host-generated secrets (`modules/secrets.nix`)
