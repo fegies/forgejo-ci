@@ -18,7 +18,7 @@ still-to-verify).
 `fegies.ci.secrets.enable = true` makes the host generate any missing file at
 first boot (`fegies-ci-secrets-gen.service`, a root oneshot ordered before
 cache-server, atticd, the attic bootstrap, the dispatcher and the pool slot
-template; they `wants`/`after` it, so a failed generation blocks them):
+template; they `requires`/`after` it, so a failed generation blocks them):
 
 - `/var/lib/fegies-ci-secrets/cache-secret` — `openssl rand -hex 32`, 0400
   root:root;
@@ -27,9 +27,11 @@ template; they `wants`/`after` it, so a failed generation blocks them):
   0440 root:fegies-ci-pool (so the `fegies-ci-pool` slot units' `atticd-atticadm`
   wrapper can read it; systemd loads it as root via EnvironmentFile).
 
-Both files are **generate-missing only**: an existing non-empty file is left
-untouched (never overwritten), an existing *empty* file fails the unit loud,
-and re-runs are idempotent. `fegies.ci.secrets.cacheSecretFile` /
+Both files are **generate-missing only**: an existing non-empty regular file
+is left untouched (never overwritten), an existing *empty* file, a symlink or
+a directory at either path fails the unit loud, and re-runs are idempotent.
+Missing parent directories are created 0700 root:root; existing ones are
+never chmod/chowned. `fegies.ci.secrets.cacheSecretFile` /
 `atticSecretFile` relocate them (`stateDir` changes both defaults), and the
 consumer options default to the generated paths; if you explicitly point a
 consumer at a different file while `secrets.enable` is on, evaluation fails
@@ -129,8 +131,9 @@ journalctl -u fegies-ci-secrets-gen -b
   oneshot `fegies-ci-secrets-gen.service` creates
   `/var/lib/fegies-ci-secrets/{cache-secret,atticd-env}` if missing, ordered
   before cache-server, atticd, the attic bootstrap, the dispatcher and the
-  pool slot template (which `wants`/`after` it). Existing files are never
-  overwritten; the unit logs only what it did (never secret values).
+  pool slot template (which `requires`/`after` it). Existing files are never
+  overwritten (a symlink or directory at the path fails the unit); the unit
+  logs only what it did (never secret values).
 
 - **Dispatcher**: `fegies-ci-pool-dispatch.service` (User=fegies-ci-pool,
   `MemoryMax=64M`, `Restart=always`); polls the org jobs list and starts/stops
@@ -180,8 +183,10 @@ journalctl -u fegies-ci-secrets-gen -b
 - **Attic push tokens: nothing to rotate by hand** — every launch mints a
   fresh 9 h token (pattern-scoped to that repo's cache; validity asserted >
   `runtimeMaxSec`); each job's token dies with its unit.
-- **atticd RS256 secret** (only on suspected leak — rotating invalidates
-  every live attic token): regenerate with `openssl genrsa -traditional 4096
+- **atticd RS256 secret** (only on suspected leak — including host
+  compromise, since the file is 0440 root:fegies-ci-pool and thus readable by
+  the launcher group — rotating invalidates every live attic token):
+  regenerate with `openssl genrsa -traditional 4096
   | base64 -w0` → update the env file → `systemctl restart atticd` → new
   launches mint against the new key immediately; in-flight jobs keep their
   old token until their `RuntimeMaxSec` (stop them manually if needed).
@@ -217,7 +222,11 @@ guard), so a malicious fork-PR can poison **only its own repo's** cache for
 cache HMAC secret remains the one cross-repo capability (forged Actions-cache
 requests for any repo until rotated). The long-lived secrets are only the
 two org tokens (registration + read-only dispatch) and atticd's RS256 secret
-file (§5). The cache HMAC secret and the atticd RS256 file can be
+file (§5). Note the RS256 key file is group-readable by `fegies-ci-pool`
+(0440, §1) because the slot units' `atticd-atticadm` wrapper reads it — a
+host-level compromise of the launcher user (not the guest) can therefore
+mint tokens for **any** cache, so rotate on any suspected host compromise
+(§5). The cache HMAC secret and the atticd RS256 file can be
 host-generated on first boot (`fegies.ci.secrets.enable`, §1) — generation
 does not change the residual, only who ran openssl and when. Full analysis:
 [`PLAN.md §4`](PLAN.md).
