@@ -6,7 +6,8 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 pub mod dispatch;
 
@@ -233,8 +234,64 @@ pub fn load_job(job_dir: &Path, instance: &Instance) -> Result<JobConfig> {
     Ok(cfg)
 }
 
-/// Validate that the four image artifacts exist.
+fn validate_path_components(label: &str, p: &str) -> Result<()> {
+    if p.is_empty() {
+        bail!("job.json {label} path is empty");
+    }
+    if p.contains('\0') {
+        bail!("job.json {label} path contains a NUL byte");
+    }
+    let path = Path::new(p);
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        bail!("job.json {label} path must not contain '.' or '..': '{p}'");
+    }
+    Ok(())
+}
+
+/// Executable paths from `job.json` (`qemu`, `mkfs`) are run directly via
+/// `Command::new` (no shell). A bare command name (no `/`, e.g. the defaults
+/// `qemu-system-x86_64` / `mkfs.ext4`) is a PATH lookup (the documented
+/// contract of `format_disk`); anything with a path separator must be
+/// absolute, so a tampered template cannot point the launcher at a relative
+/// path (resolved against the launcher's cwd) or escape via `..`.
+pub fn validate_exec_path(label: &str, p: &str) -> Result<()> {
+    validate_path_components(label, p)?;
+    if !Path::new(p).is_absolute() && p.contains('/') {
+        bail!("job.json {label} path must be absolute: '{p}'");
+    }
+    Ok(())
+}
+
+/// Validate the job-configured executable and image artifact paths (shape
+/// only; existence is checked by `validate_artifacts`).
+pub fn validate_job_paths(cfg: &JobConfig) -> Result<()> {
+    validate_exec_path("qemu", &cfg.qemu)?;
+    if let Some(mkfs) = &cfg.mkfs {
+        validate_exec_path("mkfs", mkfs)?;
+    }
+    for (label, p) in [
+        ("image.squashfs", &cfg.image.squashfs),
+        ("image.kernel", &cfg.image.kernel),
+        ("image.initrd", &cfg.image.initrd),
+        ("image.kernelParams", &cfg.image.kernel_params),
+    ] {
+        let s = p
+            .to_str()
+            .ok_or_else(|| anyhow!("job.json {label} path is not valid UTF-8"))?;
+        validate_path_components(label, s)?;
+        if !p.is_absolute() {
+            bail!("job.json {label} path must be absolute: '{}'", p.display());
+        }
+    }
+    Ok(())
+}
+
+/// Validate the job-configured paths and that the four image artifacts exist.
 pub fn validate_artifacts(cfg: &JobConfig) -> Result<()> {
+    validate_job_paths(cfg)?;
     for p in [
         &cfg.image.squashfs,
         &cfg.image.kernel,
@@ -250,6 +307,7 @@ pub fn validate_artifacts(cfg: &JobConfig) -> Result<()> {
 
 /// Parse a disk size like `40G` / `16M` / `512K` / `1T` / `123` (bytes).
 /// Binary 1024-based suffixes (G = GiB), like qemu-img does.
+/// Zero, empty and non-digit numeric parts are rejected.
 pub fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim();
     if s.is_empty() {
@@ -263,10 +321,16 @@ pub fn parse_size(s: &str) -> Result<u64> {
         'T' => (&s[..s.len() - 1], 1024u64.pow(4)),
         _ => (s, 1u64),
     };
+    let num = num.trim_start();
+    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+        bail!("invalid disk size '{s}'");
+    }
     let n: u64 = num
-        .trim()
         .parse()
         .map_err(|_| anyhow!("invalid disk size '{s}'"))?;
+    if n == 0 {
+        bail!("disk size must be > 0: '{s}'");
+    }
     n.checked_mul(mult).ok_or_else(|| anyhow!("disk size overflow '{s}'"))
 }
 
@@ -501,15 +565,34 @@ pub fn read_credential_raw(credentials_dir: &Path, name: &str) -> Result<String>
         .with_context(|| format!("credential file {} is not readable", path.display()))
 }
 
-/// Register an ephemeral ORG-scoped runner:
-/// POST {forgejo_url}/api/v1/orgs/{org}/actions/runners
-/// body {"name", "description": "fegies-ci per-job VM (ephemeral)", "ephemeral": true}
-/// Accepts any 2xx and parses {id, uuid, token}.
-pub async fn register_runner(
+/// Whole-request timeout for the launcher's HTTP client: a hung TCP/TLS
+/// handshake to Forgejo must not block registration (and with it the slot)
+/// until the unit's RuntimeMaxSec. Matches the dispatcher's client timeout.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// TCP connect timeout for the launcher's HTTP client.
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total attempts for `register_runner` (1 + 2 retries) on transient failures.
+pub const REGISTER_MAX_ATTEMPTS: u32 = 3;
+/// Base backoff between registration attempts (doubled per retry: 1s, 2s).
+pub const REGISTER_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Build the launcher's HTTP client with bounded connect and request
+/// timeouts (see `HTTP_CONNECT_TIMEOUT` / `HTTP_TIMEOUT`).
+pub fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("cannot build HTTP client")
+}
+
+/// One registration attempt. `Ok` ⇒ parsed response; `Err(Retryable)` ⇒
+/// transport error (connect/timeout) or 5xx; `Err(Fatal)` ⇒ anything else.
+async fn register_runner_once(
     http: &reqwest::Client,
     cfg: &JobConfig,
     org_token: &str,
-) -> Result<RegisterResponse> {
+) -> std::result::Result<RegisterResponse, (bool, anyhow::Error)> {
     let url = format!(
         "{}/api/v1/orgs/{}/actions/runners",
         cfg.forgejo_url.trim_end_matches('/'),
@@ -520,33 +603,85 @@ pub async fn register_runner(
         "description": "fegies-ci per-job VM (ephemeral)",
         "ephemeral": true,
     });
+    let body = serde_json::to_string(&body).map_err(|e| (false, anyhow!("runner registration failed: cannot serialize body: {e}")))?;
     let resp = http
         .post(&url)
         .header("Authorization", format!("token {org_token}"))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .body(serde_json::to_string(&body)?)
+        .body(body)
         .send()
         .await
-        .map_err(|e| anyhow!("runner registration failed: could not reach {}: {e}", cfg.forgejo_url))?;
+        .map_err(|e| (true, anyhow!("runner registration failed: could not reach {}: {e}", cfg.forgejo_url)))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        bail!("runner registration failed (HTTP {}): {}", status.as_u16(), if text.is_empty() { "(empty body)".to_string() } else { text });
+        let retry = status.is_server_error();
+        return Err((
+            retry,
+            anyhow!("runner registration failed (HTTP {}): {}", status.as_u16(), if text.is_empty() { "(empty body)".to_string() } else { text }),
+        ));
     }
     let body_display = if text.is_empty() { "(empty body)".to_string() } else { text.clone() };
     let v: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|_| anyhow!("runner registration failed (HTTP {}): response not JSON: {}", status.as_u16(), body_display))?;
+        .map_err(|_| (false, anyhow!("runner registration failed (HTTP {}): response not JSON: {}", status.as_u16(), body_display)))?;
     let uuid = v.get("uuid").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("runner registration failed (HTTP {}): response .uuid missing or empty: {}", status.as_u16(), body_display))?
+        .ok_or_else(|| (false, anyhow!("runner registration failed (HTTP {}): response .uuid missing or empty: {}", status.as_u16(), body_display)))?
         .to_string();
     let token = v.get("token").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("runner registration failed (HTTP {}): response .token missing or empty: {}", status.as_u16(), body_display))?
+        .ok_or_else(|| (false, anyhow!("runner registration failed (HTTP {}): response .token missing or empty: {}", status.as_u16(), body_display)))?
         .to_string();
     let id = v.get("id").filter(|x| x.is_number())
-        .ok_or_else(|| anyhow!("runner registration failed (HTTP {}): response .id missing or not a number: {}", status.as_u16(), body_display))?
+        .ok_or_else(|| (false, anyhow!("runner registration failed (HTTP {}): response .id missing or not a number: {}", status.as_u16(), body_display)))?
         .clone();
     Ok(RegisterResponse { id, uuid, token })
+}
+
+/// Register an ephemeral ORG-scoped runner:
+/// POST {forgejo_url}/api/v1/orgs/{org}/actions/runners
+/// body {"name", "description": "fegies-ci per-job VM (ephemeral)", "ephemeral": true}
+/// Accepts any 2xx and parses {id, uuid, token}.
+/// Retries up to `REGISTER_MAX_ATTEMPTS - 1` times with exponential backoff
+/// on transient failures (connect/timeout errors and 5xx responses) so a
+/// blip does not burn one of the dispatcher's per-handle launches.
+pub async fn register_runner(
+    http: &reqwest::Client,
+    cfg: &JobConfig,
+    org_token: &str,
+) -> Result<RegisterResponse> {
+    register_runner_with_backoff(http, cfg, org_token, REGISTER_MAX_ATTEMPTS, REGISTER_RETRY_BACKOFF).await
+}
+
+/// `register_runner` with explicit attempt count and base backoff (tests use
+/// tiny values to exercise the retry path without sleeping for seconds).
+pub async fn register_runner_with_backoff(
+    http: &reqwest::Client,
+    cfg: &JobConfig,
+    org_token: &str,
+    max_attempts: u32,
+    base_backoff: Duration,
+) -> Result<RegisterResponse> {
+    let mut attempt = 1u32;
+    loop {
+        match register_runner_once(http, cfg, org_token).await {
+            Ok(reg) => return Ok(reg),
+            Err((retryable, err)) => {
+                if !retryable || attempt >= max_attempts.max(1) {
+                    if attempt > 1 {
+                        return Err(anyhow!("{err} (after {attempt} attempts)"));
+                    }
+                    return Err(err);
+                }
+                let delay = base_backoff.saturating_mul(1u32 << (attempt - 1).min(4));
+                eprintln!(
+                    "fegies-ci: run: warning: registration attempt {attempt}/{max_attempts} failed ({err}); retrying in {}ms",
+                    delay.as_millis()
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
 }
 
 /// Mint an attic token via the adm binary. Returns the trimmed token.

@@ -11,7 +11,7 @@
 //! `--print-argv <instance>` parses job.json and prints the QEMU argv (one
 //! arg per line) without registering, touching disks, or networking.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use fegies_ci_dispatch::dispatch::write_runner_id;
 use fegies_ci_dispatch::*;
 use std::os::unix::process::CommandExt;
@@ -100,10 +100,10 @@ async fn run() -> Result<()> {
     let org_token = read_credential_trimmed(&cred_dir, &cfg.credentials.runner_token)?;
     let cache_secret = read_credential_raw(&cred_dir, &cfg.credentials.cache_secret)?;
 
-    // 1. Register an ephemeral ORG-scoped runner.
-    let http = reqwest::Client::builder()
-        .build()
-        .context("cannot build HTTP client")?;
+    // 1. Register an ephemeral ORG-scoped runner. The client carries bounded
+    //    connect/request timeouts (20s/10s) so a hung Forgejo cannot hold the
+    //    slot; `register_runner` retries transient failures briefly.
+    let http = build_http_client()?;
     let reg = register_runner(&http, &cfg, &org_token).await?;
     // Record the registered runner id in the job dir so the dispatcher's
     // orphan-runner sweep can recognize runners owned by a live unit.

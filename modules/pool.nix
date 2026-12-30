@@ -241,23 +241,31 @@ in
     };
 
     nixUpperDiskSize = mkOption {
-      type = types.str;
+      type = types.strMatching "[0-9]+[kKmMgGtT]?";
       default = "40G";
       description = ''
         Logical (sparse raw) size of the per-job NIX-UPPER disk — the ext4
         hosting the root overlay's upperdir/workdir (and with it
-        /var/log/journal + the store GC whiteouts).
+        /var/log/journal + the store GC whiteouts). Plain non-zero number
+        with an optional binary suffix (`K`/`M`/`G`/`T`, case-insensitive),
+        e.g. `40G`; parsed by the launcher's `parse_size`.
       '';
     };
     tmpDiskSize = mkOption {
-      type = types.str;
+      type = types.strMatching "[0-9]+[kKmMgGtT]?";
       default = "16G";
-      description = "Logical size of the per-job /tmp disk (sparse raw).";
+      description = ''
+        Logical size of the per-job /tmp disk (sparse raw). Non-zero number
+        with an optional `K`/`M`/`G`/`T` suffix.
+      '';
     };
     repoDiskSize = mkOption {
-      type = types.str;
+      type = types.strMatching "[0-9]+[kKmMgGtT]?";
       default = "8G";
-      description = "Logical size of the per-job runner workspace disk (sparse raw).";
+      description = ''
+        Logical size of the per-job runner workspace disk (sparse raw).
+        Non-zero number with an optional `K`/`M`/`G`/`T` suffix.
+      '';
     };
 
     forgejo = {
@@ -294,7 +302,7 @@ in
     };
 
     atticServerUrl = mkOption {
-      type = types.str;
+      type = types.strMatching "https?://[^[:space:]|&\"'<>\\\\]+";
       default = "http://10.0.2.2:4130";
       description = ''
         Base URL of the fleet attic server as seen *from inside a job VM*
@@ -302,6 +310,8 @@ in
         `fegies.ci.atticCache.port`. The dispatcher's `jobTemplate.attic`
         uses it; the launcher builds the seed's `nix_cache_url =
         <base>/<repo>`. Only wired when `fegies.ci.atticCache` is enabled.
+        Must be a plain `http(s)://` URL with no whitespace, quotes, `<`/`>`,
+        `|`, `&` or backslash (it is interpolated into guest config).
       '';
     };
 
@@ -316,11 +326,13 @@ in
     };
 
     cacheServerUrl = mkOption {
-      type = types.str;
+      type = types.strMatching "https?://[^[:space:]|&\"'<>\\\\]+";
       default = "http://10.0.2.2:4127/";
       description = ''
         URL of the fleet cache server as seen *from inside a job VM*.
         Default: slirp gateway (user-mode networking) → host loopback.
+        Must be a plain `http(s)://` URL with no whitespace, quotes, `<`/`>`,
+        `|`, `&` or backslash (it is interpolated into guest config).
       '';
     };
 
@@ -445,6 +457,27 @@ in
           in
           !atticEnabled || unit "9h" > unit cfg.runtimeMaxSec;
         message = "fegies.ci.pool.runtimeMaxSec (${cfg.runtimeMaxSec}) must be below the 9h attic token validity";
+      }
+      # Disk sizes: type regex ensures `<digits>[KMG T]?`; also require > 0
+      # (all-zero digit run is rejected by the launcher's parse_size).
+      {
+        assertion =
+          let
+            nonZero = s: builtins.match "0+[kKmMgGtT]?" s == null;
+            bad = lib.filter (s: !nonZero s) [
+              cfg.nixUpperDiskSize
+              cfg.tmpDiskSize
+              cfg.repoDiskSize
+            ];
+          in
+          bad == [ ];
+        message =
+          "fegies.ci.pool.{nixUpper,tmp,repo}DiskSize must be > 0, got: "
+          + lib.concatStringsSep ", " (lib.filter (s: builtins.match "0+[kKmMgGtT]?" s != null) [
+            cfg.nixUpperDiskSize
+            cfg.tmpDiskSize
+            cfg.repoDiskSize
+          ]);
       }
     ];
 
