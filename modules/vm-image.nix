@@ -11,10 +11,11 @@
 #   -drive system.squashfs (read-only virtio disk, the store's lower layer)
 #   -drive upper.raw (sparse raw ext4 upper of the root overlay, mkfs'd in initrd)
 #   -drive tmp.raw / repo.raw (sparse raw per-job ext4 disks, mkfs'd in initrd)
-# The three per-job disks are ext4-formatted in the INITRD (see
-# boot.initrd.systemd.services.fegies-disks-init below) — they are
-# *guaranteed fresh artifacts* (the launcher creates the files fresh per
-# job), so formatting is idempotent via an existing-fs check only.
+# The three per-job disks are NO-JOURNAL ext4 (ephemeral, throwaway, single
+# boot), formatted in the INITRD (see boot.initrd.systemd.services.
+# fegies-disks-init below) — they are *guaranteed fresh artifacts* (the
+# launcher creates the files fresh per job), so formatting is idempotent via
+# an existing-fs check only.
 #
 # ROOT LAYOUT (single overlayfs over the whole /nix tree):
 #
@@ -32,7 +33,7 @@
 #   at every boot — this pin's systemd-initrd contract — so nothing was
 #   pre-baked into the squashfs).
 #
-#   Also on the per-job ext4 disks: /tmp (tmp disk, noatime) and the runner
+#   Also on the per-job ext4 disks: /tmp (tmp disk, noatime, errors=continue) and the runner
 #   workspace (repo disk) at /workspace — the runner config's
 #   host.workdir_parent key (verified against the vendored forgejo-runner
 #   config example, `host:` section: "The parent directory of a job's
@@ -162,7 +163,10 @@ let
         exit 1
       fi
       if ! blkid -o value -s TYPE "$dev" 2>/dev/null | grep -qx "ext4"; then
-        mkfs.ext4 -q -L "$label" -F "$dev"
+        # Disks are throwaway / single-boot: no crash-safety requirement —
+        # no journal, no reserved blocks (-m 0), no discard/trim to the
+        # backing sparse file (nodiscard), lazy inode-table init.
+        mkfs.ext4 -q -L "$label" -F -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard "$dev"
       else
         echo "fegies-ci-disks-init: $dev already ext4 — keeping contents"
       fi
@@ -475,7 +479,8 @@ in
       };
     };
 
-    # The RO lower (squashfs) and the overlay upper disk are INITRD-only.
+    # The RO lower (squashfs) and the overlay upper disk (ephemeral
+    # no-journal ext4) are INITRD-only.
     # They are mounted by static initrd mount units (boot.initrd.systemd.
     # mounts) — deliberately NOT via the initrd fstab: the generator-side
     # PATH handling for x-initrd.mount entries is implicit in systemd, and
@@ -495,7 +500,7 @@ in
         what = upperDisk;
         where = upperMount;
         type = "ext4";
-        options = "noatime";
+        options = "noatime,errors=continue";
         unitConfig.DefaultDependencies = false;
         after = [ "fegies-disks-init.service" ];
         requires = [ "fegies-disks-init.service" ];
@@ -504,16 +509,17 @@ in
       }
     ];
 
-    # Per-job state disks (mkfs'd in the initrd, see fegies-disks-init).
+    # Per-job state disks (no-journal ephemeral ext4, mkfs'd in the initrd,
+    # see fegies-disks-init).
     fileSystems."/tmp" = {
       device = tmpDisk;
       fsType = "ext4";
-      options = [ "noatime" ];
+      options = [ "noatime" "errors=continue" ];
     };
     fileSystems."/workspace" = {
       device = repoDisk;
       fsType = "ext4";
-      options = [ "noatime" ];
+      options = [ "noatime" "errors=continue" ];
     };
 
     # ext4 is needed in the initrd (mkfs + upper mount) and the overlay and

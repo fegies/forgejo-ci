@@ -258,9 +258,13 @@ restore/save for any repo until rotated).
   dead weight, not a leverage point.
 - **Raw sparse disks**: per-job disks are `set_len` sparse raw files in
   `/var/lib/fegies-ci-pool/jobs/<instance>/` (removed by the sweep); no
-  qcow2/`qemu-img` and no `discard=unmap` — guest initrd mkfs ensures a fresh
-  ext4 each launch. Logical caps 40 G + 16 G + 8 G per running job, physical
-  growth = what jobs write.
+  qcow2/`qemu-img` and no `discard=unmap`; the three per-job drives ride
+  `cache=unsafe` (guest fsyncs don't hit host durability — throwaway disks,
+  no crash-safety requirement; a host crash loses the job and its dir is
+  removed). Guest initrd mkfs ensures a fresh no-journal, 0%-reserved,
+  nodiscard, lazy-itable ext4 each launch (mounted `noatime,errors=continue`).
+  Logical caps 40 G + 16 G + 8 G per running job, physical growth = what jobs
+  write.
 - **Mirror size cap**: the pull-through cache is bounded by
   `fegies.ci.nixMirror.maxCacheSize` (default `100G`); nginx evicts
   LRU-style once the cap is reached, and NARs bigger than nginx's temp-file
@@ -341,9 +345,11 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
     artifacts and `nixos.qcow2` is gone; kernel-params carry `console=ttyS0`
     + `init=<toplevel>/prepare-root`; dispatcher `jobTemplate.image` resolves
     to the four artifacts; `fegies-ci-run --print-argv` has
-    `-kernel/-initrd/-append`, a read-only raw lower drive, raw per-job drives
-    in the job dir (`upper.raw`/`tmp.raw`/`repo.raw`, no `discard=unmap`, no
-    qcow2/`qemu-img`), `-fw_cfg …file=<jobdir>/seed.json`, ga/monitor sockets
+    `-kernel/-initrd/-append`, a read-only raw lower drive (no `cache=unsafe`),
+    raw `cache=unsafe` per-job drives in the job dir
+    (`upper.raw`/`tmp.raw`/`repo.raw`, no `discard=unmap`, no
+    qcow2/`qemu-img`), no-journal ext4 mkfs / `errors=continue` mounts (asserted
+    in `ci-vm-nested-kvm-guest`), `-fw_cfg …file=<jobdir>/seed.json`, ga/monitor sockets
     in the job dir (`ga.sock`, `monitor.sock`); system.squashfs is a zstd
     squashfs;
   - `ci-vm-stage2-kernel-free` — walks the squashfs builder's manifest

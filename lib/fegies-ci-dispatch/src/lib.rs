@@ -345,8 +345,10 @@ pub struct RegisterResponse {
 }
 
 /// Build the QEMU argv for a job. `job_dir` holds seed.json, disks, sockets.
-/// Exact equivalent of lib/fegies-ci-boot.sh's argv, with raw sparse disks
-/// (no qcow2, no discard=unmap).
+/// Raw sparse disks (no qcow2, no discard=unmap); the three per-job drives
+/// use cache=unsafe: it drops host O_DSYNC/fsync per write, so guest fsyncs
+/// don't hit host durability. A host crash during a job loses the job; the
+/// job dir is removed; the disks are throwaway (no crash-safety requirement).
 pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<String>> {
     let append = std::fs::read_to_string(&cfg.image.kernel_params)
         .with_context(|| format!("cannot read kernel params {}", cfg.image.kernel_params.display()))?;
@@ -373,11 +375,11 @@ pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<
         "-append".into(), append.to_string(),
         "-drive".into(), format!("file={},if=none,read-only=on,format=raw,id=sqfs-lower", cfg.image.squashfs.display()),
         "-device".into(), "virtio-blk-pci,drive=sqfs-lower,serial=fegies-store".into(),
-        "-drive".into(), format!("file={},if=none,format=raw,id=disk-upper", upper.display()),
+        "-drive".into(), format!("file={},if=none,format=raw,cache=unsafe,id=disk-upper", upper.display()),
         "-device".into(), "virtio-blk-pci,drive=disk-upper,serial=fegies-upper".into(),
-        "-drive".into(), format!("file={},if=none,format=raw,id=disk-tmp", tmp.display()),
+        "-drive".into(), format!("file={},if=none,format=raw,cache=unsafe,id=disk-tmp", tmp.display()),
         "-device".into(), "virtio-blk-pci,drive=disk-tmp,serial=fegies-tmp".into(),
-        "-drive".into(), format!("file={},if=none,format=raw,id=disk-repo", repo.display()),
+        "-drive".into(), format!("file={},if=none,format=raw,cache=unsafe,id=disk-repo", repo.display()),
         "-device".into(), "virtio-blk-pci,drive=disk-repo,serial=fegies-repo".into(),
         "-nic".into(), "user,model=virtio-net-pci".into(),
         "-fw_cfg".into(), format!("name=opt/org.fegies/ci-seed,file={}", seed.display()),

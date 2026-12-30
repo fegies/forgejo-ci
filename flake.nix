@@ -268,13 +268,16 @@
           grep -qx -- '-kernel' argv.txt
           grep -qx -- '-initrd' argv.txt
           grep -qx -- '-append' argv.txt
-          grep -q "^file=$PWD/artifacts/system.squashfs,if=none,read-only=on,format=raw" argv.txt \
+          grep -q "^file=$PWD/artifacts/system.squashfs,if=none,read-only=on,format=raw,id=sqfs-lower$" argv.txt \
             || { echo "FAIL: the store lower drive must be read-only=on,format=raw" >&2; exit 1; }
           grep -q 'virtio-blk-pci,drive=sqfs-lower,serial=fegies-store' argv.txt \
             || { echo "FAIL: the store lower must ride a virtio-blk device with its serial" >&2; exit 1; }
+          if grep 'id=sqfs-lower' argv.txt | grep -q 'cache=unsafe'; then
+            echo "FAIL: cache=unsafe must not be on the read-only squashfs lower" >&2; exit 1
+          fi
           for d in upper tmp repo; do
-            grep -qx "file=$jobdir/$d.raw,if=none,format=raw,id=disk-$d" argv.txt \
-              || { echo "FAIL: per-job $d drive must be a raw drive in the job dir" >&2; exit 1; }
+            grep -qx "file=$jobdir/$d.raw,if=none,format=raw,cache=unsafe,id=disk-$d" argv.txt \
+              || { echo "FAIL: per-job $d drive must be a raw cache=unsafe drive in the job dir" >&2; exit 1; }
           done
           if grep -q 'discard=unmap' argv.txt; then
             echo "FAIL: discard=unmap must be gone (raw sparse drives)" >&2; exit 1
@@ -760,6 +763,16 @@
             runnerScript = toString (
               probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStart
             );
+            # Ephemeral-disk speedups: no-journal ext4 mkfs + mount options.
+            disksInitScript = probe.config.boot.initrd.systemd.services.fegies-disks-init.script;
+            upperMountOpts =
+              (lib.findFirst
+                (m: m.where == "/nix-rt")
+                { options = ""; }
+                probe.config.boot.initrd.systemd.mounts
+              ).options;
+            tmpFsOpts = lib.concatStringsSep "," probe.config.fileSystems."/tmp".options;
+            wsFsOpts = lib.concatStringsSep "," probe.config.fileSystems."/workspace".options;
           } ''
             set -euo pipefail
 
@@ -813,6 +826,21 @@
               || { echo "FAIL: runner script lacks legacy one-job --wait fallback" >&2; exit 1; }
             grep -qF -- '--handle "$HANDLE"' runner-script.txt \
               || { echo "FAIL: runner script does not pass --handle \"\$HANDLE\"" >&2; exit 1; }
+
+            # (e) ephemeral-disk speedups: no-journal/0%-reserved/nodiscard
+            # mkfs.ext4 in disks-init; noatime,errors=continue on the ext4
+            # upper and the /tmp + /workspace file systems.
+            printf '%s\n' "$disksInitScript" > disks-init.txt
+            for flag in '^has_journal' '-m 0' 'nodiscard' 'lazy_itable_init=1'; do
+              grep -qF -- "$flag" disks-init.txt \
+                || { echo "FAIL: disks-init mkfs.ext4 lacks '$flag'" >&2; exit 1; }
+            done
+            [ "$upperMountOpts" = "noatime,errors=continue" ] \
+              || { echo "FAIL: ext4 upper mount options must be noatime,errors=continue (got '$upperMountOpts')" >&2; exit 1; }
+            case ",$tmpFsOpts," in *,noatime,*) ;; *) echo "FAIL: /tmp lacks noatime" >&2; exit 1;; esac
+            case ",$tmpFsOpts," in *,errors=continue,*) ;; *) echo "FAIL: /tmp lacks errors=continue" >&2; exit 1;; esac
+            case ",$wsFsOpts," in *,noatime,*) ;; *) echo "FAIL: /workspace lacks noatime" >&2; exit 1;; esac
+            case ",$wsFsOpts," in *,errors=continue,*) ;; *) echo "FAIL: /workspace lacks errors=continue" >&2; exit 1;; esac
 
             echo "fegies-ci nested-kvm guest passthrough: OK (initrd nixos.conf carries the option lines; marker in ExecStartPre exactly once; handle-aware one-job)"
             touch $out

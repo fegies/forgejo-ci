@@ -163,11 +163,11 @@ fn argv_matches_boot_script_fixture() {
         "-append", "console=ttyS0 init=/nix/store/xxx/init",
         "-drive", "file=/nix/store/aaa-system.squashfs,if=none,read-only=on,format=raw,id=sqfs-lower",
         "-device", "virtio-blk-pci,drive=sqfs-lower,serial=fegies-store",
-        "-drive", &format!("file={jd}/upper.raw,if=none,format=raw,id=disk-upper"),
+        "-drive", &format!("file={jd}/upper.raw,if=none,format=raw,cache=unsafe,id=disk-upper"),
         "-device", "virtio-blk-pci,drive=disk-upper,serial=fegies-upper",
-        "-drive", &format!("file={jd}/tmp.raw,if=none,format=raw,id=disk-tmp"),
+        "-drive", &format!("file={jd}/tmp.raw,if=none,format=raw,cache=unsafe,id=disk-tmp"),
         "-device", "virtio-blk-pci,drive=disk-tmp,serial=fegies-tmp",
-        "-drive", &format!("file={jd}/repo.raw,if=none,format=raw,id=disk-repo"),
+        "-drive", &format!("file={jd}/repo.raw,if=none,format=raw,cache=unsafe,id=disk-repo"),
         "-device", "virtio-blk-pci,drive=disk-repo,serial=fegies-repo",
         "-nic", "user,model=virtio-net-pci",
         "-fw_cfg", &format!("name=opt/org.fegies/ci-seed,file={jd}/seed.json"),
@@ -182,6 +182,17 @@ fn argv_matches_boot_script_fixture() {
     let joined = argv.join(" ");
     assert!(!joined.contains("qcow2"));
     assert!(!joined.contains("discard"));
+    // cache=unsafe on the three per-job drives only, never the RO lower.
+    for d in ["upper", "tmp", "repo"] {
+        let drive = argv
+            .iter()
+            .find(|a| a.contains(&format!("id=disk-{d}")))
+            .unwrap();
+        assert!(drive.contains("cache=unsafe"), "missing cache=unsafe on {d}");
+    }
+    let lower = argv.iter().find(|a| a.contains("id=sqfs-lower")).unwrap();
+    assert!(lower.contains("read-only=on") && lower.contains("format=raw"));
+    assert!(!lower.contains("cache=unsafe"));
     let _ = std::fs::remove_file(&kp);
 }
 
