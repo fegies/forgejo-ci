@@ -104,7 +104,7 @@ fn base_state() -> TickState {
 fn plan_(
     cfg: &DispatchConfig,
     st: &TickState,
-    launches: &mut HashMap<String, u32>,
+    launches: &mut HashMap<LaunchKey, u32>,
 ) -> PlanOutcome {
     let mut seen = HashMap::new();
     plan(cfg, st, launches, &mut seen)
@@ -494,7 +494,7 @@ fn vanished_job_stops_unit() {
     let start = (st.host.uptime_secs - 5) * 1_000_000;
     st.units = Some(vec![unit("alpha.gone", "active", Some(start))]);
     st.jobs = vec![]; // job vanished entirely
-    let mut launches = HashMap::from([("gone".to_string(), 1u32)]);
+    let mut launches = HashMap::from([(("alpha".to_string(), "gone".to_string()), 1u32)]);
     let out = plan_(&cfg, &st, &mut launches);
     assert!(out
         .actions
@@ -516,15 +516,16 @@ fn relaunch_cap_and_relaunch_after_stopped_unit() {
     st.jobs = vec![job(1, "h", 1, "waiting", &["nixos-kvm"])];
 
     // First launch.
+    let key = ("alpha".to_string(), "h".to_string());
     let mut launches = HashMap::new();
     let out = plan_(&cfg, &st, &mut launches);
     assert_eq!(starts(&out.actions), vec!["alpha.h"]);
-    *launches.entry("h".to_string()).or_insert(0) += 1;
+    *launches.entry(key.clone()).or_insert(0) += 1;
     // The unit now exists and is failed → relaunch allowed (attempt 2).
     st.units = Some(vec![unit("alpha.h", "failed", Some(9_999_000_000))]);
     let out = plan_(&cfg, &st, &mut launches);
     assert_eq!(starts(&out.actions), vec!["alpha.h"]);
-    *launches.entry("h".to_string()).or_insert(0) += 1;
+    *launches.entry(key.clone()).or_insert(0) += 1;
     // Third time: cap reached.
     let out = plan_(&cfg, &st, &mut launches);
     assert!(starts(&out.actions).is_empty());
@@ -532,11 +533,58 @@ fn relaunch_cap_and_relaunch_after_stopped_unit() {
         .cap_skips
         .iter()
         .any(|s| s.handle == "h" && s.reason == CapReason::RetryCap));
-    // Launch record dropped once the handle leaves waiting+running and has no unit → cap resets.
+    // Launch record dropped once the (repo, handle) leaves waiting+running
+    // and has no unit → cap resets when the same handle returns.
     st.units = Some(vec![]);
     st.jobs = vec![];
     plan_(&cfg, &st, &mut launches);
-    assert!(!launches.contains_key("h"));
+    assert!(!launches.contains_key(&key));
+    // A handle returns on a new job: its count starts fresh.
+    st.jobs = vec![job(2, "h", 1, "waiting", &["nixos-kvm"])];
+    let out = plan_(&cfg, &st, &mut launches);
+    assert_eq!(starts(&out.actions), vec!["alpha.h"]);
+}
+
+#[test]
+fn launch_retry_budget_is_keyed_by_repo_and_handle() {
+    // maxLaunchesPerHandle 1, alpha 1 slot, beta 2 slots.
+    let txt = config_json(r#", "maxLaunchesPerHandle": 1"#);
+    let cfg = serde_json::from_str::<DispatchConfigFile>(&txt).unwrap().validate().unwrap();
+    let mut st = base_state();
+    st.jobs = vec![
+        job(1, "shared", 1, "waiting", &["nixos-kvm"]),
+        job(2, "shared", 2, "waiting", &["nixos-kvm"]),
+    ];
+    let key_a = ("alpha".to_string(), "shared".to_string());
+    let key_b = ("beta".to_string(), "shared".to_string());
+    // Repo alpha already spent its whole retry budget on "shared".
+    let mut launches = HashMap::from([(key_a.clone(), 1u32)]);
+    let out = plan_(&cfg, &st, &mut launches);
+    // Alpha is capped, but beta's job has the same handle in a different repo:
+    // its own (repo, handle) key is fresh, so beta launches.
+    assert!(out
+        .cap_skips
+        .iter()
+        .any(|s| s.repo == "alpha" && s.handle == "shared" && s.reason == CapReason::RetryCap));
+    assert_eq!(starts(&out.actions), vec!["beta.shared"]);
+    // Beta's count is not initialized by plan (the dispatcher records it on
+    // launch); record it and confirm beta is then capped on its own budget.
+    *launches.entry(key_b.clone()).or_insert(0) += 1;
+    st.jobs = vec![job(2, "shared", 2, "waiting", &["nixos-kvm"])];
+    let out = plan_(&cfg, &st, &mut launches);
+    assert!(starts(&out.actions).is_empty());
+    assert!(out
+        .cap_skips
+        .iter()
+        .any(|s| s.repo == "beta" && s.handle == "shared" && s.reason == CapReason::RetryCap));
+    // Alpha's job vanished from the job list → its launch count is dropped.
+    assert!(!launches.contains_key(&key_a));
+    assert!(launches.contains_key(&key_b));
+    // Alpha's handle returns with a fresh job: the vanished count was dropped,
+    // so alpha can launch again while beta's same-handle count is untouched.
+    st.jobs = vec![job(3, "shared", 1, "waiting", &["nixos-kvm"])];
+    let out = plan_(&cfg, &st, &mut launches);
+    assert_eq!(starts(&out.actions), vec!["alpha.shared"]);
 }
 
 #[test]
@@ -549,16 +597,44 @@ fn unknown_repo_id_reported_and_skipped() {
     assert_eq!(out.unknown_repo_ids, vec![99]);
 
     let mut tr = RepoMapTracker::default();
-    // First tick (startup) always refreshes; then every 10 ticks.
-    assert!(tr.should_refresh(false, 10)); // startup
-    for _ in 0..9 {
-        assert!(!tr.should_refresh(false, 10));
+    // First call (startup) always refreshes; a refresh resets the counter to
+    // 0, so periodic refreshes are exactly `period` ticks apart (not
+    // `period - 1` as the old reset-to-1 behaviour produced).
+    assert!(tr.should_refresh(false, 10)); // startup (call 0)
+    let mut refreshed_at = vec![];
+    for k in 1..=30 {
+        if tr.should_refresh(false, 10) {
+            refreshed_at.push(k);
+        }
     }
-    assert!(tr.should_refresh(false, 10)); // 10 ticks since refresh
-    assert!(!tr.should_refresh(false, 10));
-    assert!(tr.should_refresh(true, 10)); // unknown id forces immediate refresh
+    assert_eq!(refreshed_at, vec![11, 22]);
+    // Unknown repo id forces an immediate refresh.
+    assert!(tr.should_refresh(true, 10));
     assert!(!tr.should_refresh(false, 10));
     assert!(tr.should_refresh(true, 10)); // unknown again forces again
+}
+
+#[test]
+fn repo_map_tracker_refresh_period_is_exact() {
+    let mut tr = RepoMapTracker::default();
+    assert!(tr.should_refresh(false, 10)); // startup
+    let mut refreshed_at = vec![];
+    for k in 1..=25 {
+        if tr.should_refresh(false, 10) {
+            refreshed_at.push(k);
+        }
+    }
+    assert_eq!(refreshed_at, vec![11, 22]);
+    // Failed refresh: unknown id ignored until the next period is due.
+    let mut tr = RepoMapTracker::default();
+    assert!(tr.should_refresh(false, 4)); // startup
+    tr.record_refresh(false);
+    // Unknown-id refreshes are suppressed while failing until the regular
+    // period (4 ticks) is due; print the sequence for clarity.
+    let calls: Vec<bool> = (0..8).map(|_| tr.should_refresh(true, 4)).collect();
+    assert_eq!(calls, vec![false, false, false, false, true, false, false, false], "{calls:?}");
+    tr.record_refresh(true);
+    assert!(tr.should_refresh(true, 4), "unknown not retried after success");
 }
 
 #[test]
@@ -665,11 +741,74 @@ fn orphan_runner_sweep_policy() {
     let out = plan_(&cfg, &st_handle, &mut HashMap::new());
     assert!(out.actions.iter().all(|a| !matches!(a, Action::DeleteRunner { .. })));
 
-    // Runner name matching helper: bare handle names never match.
-    assert!(runner_name_contains_handle("fegies-ci-my-repo-h-1", "h-1"));
-    assert!(!runner_name_contains_handle("fegies-ci-my-repo-h-1", "h-2"));
-    assert!(!runner_name_contains_handle("fegies-ci-alpha-", ""));
-    assert!(!runner_name_contains_handle("h-1", "h-1"));
+    // Exact runner-name matching: only `fegies-ci-<repo>-<handle>` matches a
+    // known (repo, handle) pair; a suffix from another repo does not, and
+    // empty handles never match.
+    assert!(runner_name_matches("fegies-ci-my-repo-h-1", "my-repo", "h-1"));
+    assert!(!runner_name_matches("fegies-ci-my-repo-h-1", "my-repo", "h-2"));
+    assert!(!runner_name_matches("fegies-ci-my-repo-h-1", "other", "h-1"));
+    assert!(!runner_name_matches("fegies-ci-alpha-", "alpha", ""));
+    assert!(!runner_name_matches("h-1", "alpha", "h-1"));
+}
+
+#[test]
+fn orphan_sweep_requires_exact_repo_and_handle_runner_name() {
+    let cfg = cfg_default();
+    let mut st = base_state();
+    // Handle "abc" is waiting in repo alpha.
+    st.jobs = vec![job(1, "abc", 1, "waiting", &["nixos-kvm"])];
+    st.units = Some(vec![]);
+    let mut seen = HashMap::new();
+    plan(&cfg, &st, &mut HashMap::new(), &mut seen);
+    // First sweep: the exact expected name is protected (never enters seen).
+    st.runners = vec![
+        ghost_runner(60, "fegies-ci-alpha-abc"),
+        ghost_runner(61, "fegies-ci-other-abc"),
+    ];
+    let mut seen = HashMap::from([("61".to_string(), 5u32)]);
+    let out = plan(&cfg, &st, &mut HashMap::new(), &mut seen);
+    assert!(!out.actions.iter().any(|a| matches!(a, Action::DeleteRunner { id, .. } if id == "60")));
+    // A runner for a different repo that merely ends in the same handle is
+    // NOT protected and (pre-seen) is deleted.
+    assert!(out.actions.iter().any(|a| matches!(a, Action::DeleteRunner { id, .. } if id == "61")), "{:?}", out.actions);
+    // Same for an owned instance with a matching handle but another repo.
+    let mut st2 = base_state();
+    st2.units = Some(vec![unit("beta.abc", "active", Some(9_999_000_000))]);
+    st2.runners = vec![ghost_runner(62, "fegies-ci-other-abc")];
+    let mut seen2 = HashMap::from([("62".to_string(), 5u32)]);
+    let out = plan(&cfg, &st2, &mut HashMap::new(), &mut seen2);
+    assert!(out.actions.iter().any(|a| matches!(a, Action::DeleteRunner { id, .. } if id == "62")));
+}
+
+#[test]
+fn recently_started_entries_expire_after_ttl() {
+    let mut map = HashMap::from([
+        ("alpha.old".to_string(), 100u64),
+        ("alpha.fresh".to_string(), 190u64),
+    ]);
+    // TTL 60s at t=200: alpha.old (age 100) expires, alpha.fresh (age 10) stays.
+    let fresh = prune_recently_started(&mut map, 200, 60);
+    assert_eq!(fresh, vec!["alpha.fresh".to_string()]);
+    assert!(!map.contains_key("alpha.old"));
+    // Exact boundary is kept (age == ttl).
+    let fresh = prune_recently_started(&mut map, 250, 60);
+    assert_eq!(fresh, vec!["alpha.fresh".to_string()]);
+    // One second past the TTL is dropped.
+    let fresh = prune_recently_started(&mut map, 251, 60);
+    assert!(fresh.is_empty());
+    assert!(map.is_empty());
+}
+
+#[test]
+fn config_validate_rejects_disk_grace_not_above_claim_timeout() {
+    for (claim, grace, ok) in [(60u64, 120u64, true), (60, 61, true), (60, 60, false), (61, 60, false)] {
+        let txt = config_json(&format!(
+            r#", "claimTimeoutSecs": {claim}, "diskGraceSecs": {grace}"#
+        ));
+        let f: DispatchConfigFile = serde_json::from_str(&txt).unwrap();
+        let res = f.validate();
+        assert_eq!(res.is_ok(), ok, "claim={claim} grace={grace}: {:?}", res.err());
+    }
 }
 
 #[test]
@@ -686,11 +825,13 @@ fn disk_sweep_policy() {
         JobDirInfo { instance: "alpha.edge".into(), runner_id: None, age_secs: 120 },
         // absent unit, older than grace → remove
         JobDirInfo { instance: "alpha.old".into(), runner_id: None, age_secs: 121 },
-        // failed unit still listed → keep
+        // failed unit still listed → not an owner (terminal): remove
         JobDirInfo { instance: "beta.failed".into(), runner_id: None, age_secs: 500 },
     ];
-    let mut st_full = st.clone();
-    st_full.units.as_mut().unwrap().push(unit("beta.failed", "failed", None));
+    st.units
+        .as_mut()
+        .unwrap()
+        .push(unit("beta.failed", "failed", None));
     let out = plan_(&cfg, &st, &mut HashMap::new());
     let removed: Vec<String> = out
         .actions
@@ -701,6 +842,10 @@ fn disk_sweep_policy() {
         })
         .collect();
     assert_eq!(removed, vec!["alpha.old", "beta.failed"]);
+    // A failed unit is not carried into `live_instances` (prev_instances
+    // grace), so it cannot protect its runner/job dir on later ticks either.
+    assert!(out.live_instances.contains(&"alpha.live".to_string()));
+    assert!(!out.live_instances.contains(&"beta.failed".to_string()));
 
     // D-Bus unit listing failure (units None) → skip the disk sweep.
     let mut st_none = st;
@@ -1009,7 +1154,9 @@ async fn http_fetch_repo_map_paginates_by_accumulated_count() {
     ]);
     let cfg = cfg_for_base(&base, &[]);
     let http = reqwest::Client::new();
-    let map = fetch_repo_map(&http, &cfg, "T").await.unwrap();
+    let fetched = fetch_repo_map(&http, &cfg, "T").await.unwrap();
+    assert!(fetched.complete);
+    let map = fetched.map;
     // page1: 50 rows, 49 unique ids (0..=48, id 0 duplicated); page2: 3 → 52 unique.
     assert_eq!(map.len(), 52);
     assert_eq!(map.get(&52).map(String::as_str), Some("r52"));
@@ -1030,9 +1177,32 @@ async fn http_fetch_repo_map_paginates_by_accumulated_count() {
         (200, "X-Total-Count: 50\r\n", Box::leak(page_full.into_boxed_str()) as &'static str),
     ]);
     let cfg2 = cfg_for_base(&base2, &[]);
-    let map2 = fetch_repo_map(&http, &cfg2, "T").await.unwrap();
-    assert_eq!(map2.len(), 50);
+    let fetched2 = fetch_repo_map(&http, &cfg2, "T").await.unwrap();
+    assert!(fetched2.complete);
+    assert_eq!(fetched2.map.len(), 50);
     assert_eq!(seen2.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn http_fetch_repo_map_reports_incomplete_at_page_cap() {
+    // 40 full pages + one more page would follow; the cap makes the fetch
+    // incomplete (so the caller merges instead of replacing the map).
+    let page: String = format!(
+        "[{}]",
+        (0..50)
+            .map(|i| format!(r#"{{"id":{i},"name":"r{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let page: &'static str = Box::leak(page.into_boxed_str());
+    let responses = (0..40)
+        .map(|_| (200u16, "X-Total-Count: 9999\r\n", page))
+        .collect::<Vec<_>>();
+    let (base, _seen) = mock_sequence(responses);
+    let cfg = cfg_for_base(&base, &[]);
+    let http = reqwest::Client::new();
+    let fetched = fetch_repo_map(&http, &cfg, "T").await.unwrap();
+    assert!(!fetched.complete);
 }
 
 #[test]
@@ -1046,6 +1216,33 @@ fn repo_map_merge_never_replaces_wholesale() {
     // Empty partial page leaves the existing map intact.
     merge_repo_map(&mut existing, &HashMap::new());
     assert_eq!(existing.len(), 3);
+}
+
+#[test]
+fn repo_map_apply_replaces_on_complete_and_merges_on_incomplete() {
+    let mut existing = HashMap::from([(1, "alpha".to_string()), (2, "beta".to_string())]);
+    // Complete fetch: renamed id 2 and deleted id 1 are reflected.
+    let complete = RepoMapFetch {
+        map: HashMap::from([(2, "beta-renamed".to_string()), (3, "gamma".to_string())]),
+        complete: true,
+    };
+    apply_repo_map_fetch(&mut existing, &complete);
+    assert_eq!(existing.len(), 2);
+    assert_eq!(existing.get(&1), None);
+    assert_eq!(existing.get(&2).map(String::as_str), Some("beta-renamed"));
+    assert_eq!(existing.get(&3).map(String::as_str), Some("gamma"));
+
+    // Incomplete fetch: merge only, existing entries (incl. ids not in the
+    // partial page) stay.
+    let incomplete = RepoMapFetch {
+        map: HashMap::from([(2, "beta-again".to_string()), (4, "delta".to_string())]),
+        complete: false,
+    };
+    apply_repo_map_fetch(&mut existing, &incomplete);
+    assert_eq!(existing.len(), 3);
+    assert_eq!(existing.get(&2).map(String::as_str), Some("beta-again"));
+    assert_eq!(existing.get(&3).map(String::as_str), Some("gamma"));
+    assert_eq!(existing.get(&4).map(String::as_str), Some("delta"));
 }
 
 #[tokio::test]
@@ -1112,8 +1309,10 @@ fn orphan_sweep_protects_fresh_units_and_recent_instances() {
     let out = plan(&cfg, &st, &mut HashMap::new(), &mut seen);
     assert!(out.actions.iter().any(|a| matches!(a, Action::StopUnit { .. })));
     assert!(!out.actions.iter().any(|a| matches!(a, Action::DeleteRunner { .. })), "{:?}", out.actions);
-    // Same for failed/inactive listed units (still own the runner by name).
-    for state in ["failed", "inactive", "activating", "active"] {
+    // Live listed units (activating/active) still own the runner by name.
+    // Terminal listed units (failed/inactive) do NOT: they hold no slot and
+    // their job is gone, so the orphan runner and job dir must be sweepable.
+    for state in ["activating", "active"] {
         let mut st = base_state();
         st.units = Some(vec![unit("alpha.x", state, Some(9_999_000_000))]);
         st.runners = vec![RunnerRow { id: Some(serde_json::json!(40)), name: "fegies-ci-alpha-x".into(), ephemeral: true }];
@@ -1121,6 +1320,22 @@ fn orphan_sweep_protects_fresh_units_and_recent_instances() {
         let mut seen = HashMap::from([("40".to_string(), 5u32)]);
         let out = plan(&cfg, &st, &mut HashMap::new(), &mut seen);
         assert!(!out.actions.iter().any(|a| matches!(a, Action::DeleteRunner { .. })), "state={state}: {:?}", out.actions);
+    }
+    for state in ["failed", "inactive"] {
+        let mut st = base_state();
+        st.units = Some(vec![unit("alpha.x", state, Some(9_999_000_000))]);
+        st.runners = vec![RunnerRow { id: Some(serde_json::json!(40)), name: "fegies-ci-alpha-x".into(), ephemeral: true }];
+        st.job_dirs = vec![JobDirInfo { instance: "alpha.x".into(), runner_id: Some("40".into()), age_secs: 999 }];
+        let mut seen = HashMap::from([("40".to_string(), 5u32)]);
+        let out = plan(&cfg, &st, &mut HashMap::new(), &mut seen);
+        assert!(
+            out.actions.iter().any(|a| matches!(a, Action::DeleteRunner { id, .. } if id == "40")),
+            "state={state}: {:?}", out.actions
+        );
+        assert!(
+            out.actions.iter().any(|a| matches!(a, Action::RemoveJobDir { instance } if instance == "alpha.x")),
+            "state={state}: {:?}", out.actions
+        );
     }
 
     // (d) Late-claimed runner (job in_progress → no waiting/running row):
