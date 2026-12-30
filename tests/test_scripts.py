@@ -184,6 +184,48 @@ class NixPushHookContractTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(invoked, [])
 
+    def test_config_toml_quotes_special_chars(self):
+        # Seed-derived env values must not break out of the TOML string (a
+        # `"` or `\` in the server URL/token) and a newline skips the push.
+        import tomllib
+        tmp = scratch_dir(self)
+        stub_dir = _make_push_hook_fixtures(tmp)
+        captured = os.path.join(tmp, "captured")
+        # At the moment `attic` runs, XDG_CONFIG_HOME points at the throwaway
+        # dir holding attic/config.toml (removed when the hook exits) — save it.
+        attic_stub = os.path.join(stub_dir, "attic")
+        with open(attic_stub, encoding="utf-8") as fh:
+            script = fh.read()
+        write_file(attic_stub, script.replace(
+            'exec ', f'cp "$XDG_CONFIG_HOME/attic/config.toml" {captured} 2>/dev/null; exec '),
+            mode=0o755)
+        env = script_env({
+            "PATH": stub_dir + os.pathsep + os.environ.get("PATH", ""),
+            "FEGIES_TEST_HOOK_LOG": os.path.join(tmp, "hook.log"),
+            "GITHUB_EVENT_NAME": "push",
+            "FEGIES_ATTIC_CACHE": REPO_ATTACH,
+            "FEGIES_ATTIC_SERVER_URL": 'http://10.0.2.2:4130/' + '"\\inject',
+            "FEGIES_ATTIC_TOKEN": 'tok"\\en',
+            "OUT_PATHS": "/nix/store/pr-x",
+        })
+        proc = run_lib_script(PUSH_HOOK_NAME, env, cwd=tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(captured, "rb") as fh:
+            cfg = tomllib.load(fh)
+        self.assertEqual(cfg["servers"]["fleet"]["endpoint"],
+                         'http://10.0.2.2:4130/"\\inject/')
+        self.assertEqual(cfg["servers"]["fleet"]["token"], 'tok"\\en')
+
+    def test_newline_in_attic_env_skips_the_push(self):
+        env = {"GITHUB_EVENT_NAME": "push",
+               "FEGIES_ATTIC_CACHE": REPO_ATTACH,
+               "FEGIES_ATTIC_SERVER_URL": "http://10.0.2.2:4130\ninjected = 1",
+               "FEGIES_ATTIC_TOKEN": FAKE_ATTIC_TOKEN,
+               "OUT_PATHS": "/nix/store/pr-x"}
+        proc, invoked = self._run_hook(env)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual([i for i in invoked if i["bin"] == "attic"], [])
+
     def test_failed_push_never_fails_the_build(self):
         env = {"GITHUB_EVENT_NAME": "push",
                "FEGIES_ATTIC_CACHE": REPO_ATTACH,
