@@ -116,6 +116,61 @@ fn parse_size_works() {
     assert!(parse_size("12GB").is_err());
     assert!(parse_size("-1G").is_err());
     assert!(parse_size("abc").is_err());
+    // Zero / empty numeric part / non-digit numeric part ⇒ rejected.
+    for bad in ["0", "0G", "0K", "0M", "0T", " 0 ", "G", "  K", "+1G", "1.5G", "1 G", "1_0G"] {
+        assert!(parse_size(bad).is_err(), "parse_size({bad:?}) must fail");
+    }
+    // Leading/trailing whitespace around the number is tolerated.
+    assert_eq!(parse_size(" 8G ").unwrap(), 8 * 1024u64.pow(3));
+    // Overflow still rejected.
+    assert!(parse_size("99999999999999999999999T").is_err());
+}
+
+#[test]
+fn job_paths_validated() {
+    let cfg: JobConfig = serde_json::from_str(FIXTURE_JOB).unwrap();
+    assert!(validate_job_paths(&cfg).is_ok());
+    // Bare command name (PATH lookup) and absolute path are both fine.
+    let mut c = cfg.clone();
+    c.qemu = "qemu-system-x86_64".into();
+    assert!(validate_job_paths(&c).is_ok());
+    c.qemu = "/nix/store/fff-qemu/bin/qemu-system-x86_64".into();
+    assert!(validate_job_paths(&c).is_ok());
+    // Relative-with-separator, `.`/`..`, NUL and empty are rejected.
+    for bad in ["./qemu", "bin/qemu", "../qemu", ".", "..", "/nix/store/../bin/qemu", "/..", "/nix/store/bin/qemu\0x", ""] {
+        c.qemu = bad.into();
+        assert!(validate_job_paths(&c).is_err(), "qemu={bad:?} must fail");
+    }
+
+    // mkfs: bare name / absolute / None okay; relative-with-slash & traversal rejected.
+    let mut c = cfg.clone();
+    c.mkfs = Some("mkfs.ext4".into());
+    assert!(validate_job_paths(&c).is_ok());
+    c.mkfs = Some("./mkfs.ext4".into());
+    assert!(validate_job_paths(&c).is_err());
+    c.mkfs = Some("sbin/mkfs.ext4".into());
+    assert!(validate_job_paths(&c).is_err());
+    c.mkfs = Some("/usr/../bin/mkfs.ext4".into());
+    assert!(validate_job_paths(&c).is_err());
+    c.mkfs = None;
+    assert!(validate_job_paths(&c).is_ok());
+
+    // Image artifact paths: each must be absolute and free of `..`.
+    let bases = cfg.clone();
+    let fields: [fn(&mut JobConfig) -> &mut PathBuf; 4] = [
+        |c| &mut c.image.squashfs,
+        |c| &mut c.image.kernel,
+        |c| &mut c.image.initrd,
+        |c| &mut c.image.kernel_params,
+    ];
+    for f in fields {
+        let mut c = bases.clone();
+        *f(&mut c) = PathBuf::from("relative/artifact");
+        assert!(validate_job_paths(&c).is_err());
+        let mut c = bases.clone();
+        *f(&mut c) = PathBuf::from("/nix/store/../escape");
+        assert!(validate_job_paths(&c).is_err());
+    }
 }
 
 #[test]
@@ -159,6 +214,7 @@ fn argv_matches_boot_script_fixture() {
     std::fs::write(jobdir.join("job.json"), job).unwrap();
     let inst = Instance::parse(instance).unwrap();
     let cfg = load_job(&jobdir, &inst).unwrap();
+    validate_job_paths(&cfg).unwrap();
     let argv = qemu_argv(&cfg, instance, &jobdir).unwrap();
     let jd = jobdir.display();
     let expected: Vec<String> = vec![
@@ -360,6 +416,136 @@ async fn register_runner_rejects_non_2xx_and_bad_body() {
     let cfg2: JobConfig = serde_json::from_str(&job2).unwrap();
     let err = register_runner(&http, &cfg2, "T").await.unwrap_err();
     assert!(err.to_string().contains(".token missing"), "{err}");
+}
+
+/// Mock server that serves `responses.len()` requests on one listener, each
+/// with its own status + body, counting requests in `count`.
+fn mock_server_seq(
+    responses: Vec<(&'static str, &'static str)>,
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    use std::sync::atomic::Ordering;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            count.fetch_add(1, Ordering::SeqCst);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn register_runner_retries_5xx_then_succeeds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = mock_server_seq(
+        vec![
+            ("503 Service Unavailable", r#"{"message":"try later"}"#),
+            ("502 Bad Gateway", r#"{"message":"bad gw"}"#),
+            ("201 Created", r#"{"id":9,"uuid":"u-retry","token":"tok-retry"}"#),
+        ],
+        count.clone(),
+    );
+    let job = FIXTURE_JOB.replace("https://gitea.example.test", &base);
+    let cfg: JobConfig = serde_json::from_str(&job).unwrap();
+    let http = build_http_client().unwrap();
+    let reg = register_runner_with_backoff(&http, &cfg, "T", 3, std::time::Duration::from_millis(1))
+        .await
+        .unwrap();
+    assert_eq!(reg.uuid, "u-retry");
+    assert_eq!(reg.token, "tok-retry");
+    assert_eq!(count.load(Ordering::SeqCst), 3, "should have retried 2 times");
+}
+
+#[tokio::test]
+async fn register_runner_does_not_retry_4xx_and_bounds_5xx() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 403 is fatal: only one request reaches the server, no retry.
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = mock_server_seq(
+        vec![
+            ("403 Forbidden", r#"{"message":"denied"}"#),
+            ("201 Created", r#"{"id":1,"uuid":"u","token":"t"}"#),
+        ],
+        count.clone(),
+    );
+    let job = FIXTURE_JOB.replace("https://gitea.example.test", &base);
+    let cfg: JobConfig = serde_json::from_str(&job).unwrap();
+    let http = build_http_client().unwrap();
+    let err = register_runner_with_backoff(&http, &cfg, "T", 3, std::time::Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "403 must not be retried");
+
+    // Persistent 500: bounded by max_attempts (2 here), error mentions attempts.
+    let count2 = std::sync::Arc::new(AtomicUsize::new(0));
+    let base2 = mock_server_seq(
+        vec![
+            ("500 Internal Server Error", r#"{"message":"boom"}"#),
+            ("500 Internal Server Error", r#"{"message":"boom"}"#),
+        ],
+        count2.clone(),
+    );
+    let job2 = FIXTURE_JOB.replace("https://gitea.example.test", &base2);
+    let cfg2: JobConfig = serde_json::from_str(&job2).unwrap();
+    let err = register_runner_with_backoff(&http, &cfg2, "T", 2, std::time::Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("HTTP 500"), "{err}");
+    assert!(err.to_string().contains("2 attempts"), "{err}");
+    assert_eq!(count2.load(Ordering::SeqCst), 2);
+}
+
+/// A server that accepts the connection and reads the request but never
+/// writes a response (simulates a hung Forgejo).
+fn stalled_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let _conns: Vec<_> = listener.incoming().take(4).collect();
+        // Hold the accepted sockets open, never respond.
+        thread::sleep(std::time::Duration::from_secs(30));
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn register_runner_times_out_on_stalled_server() {
+    let base = stalled_server();
+    let job = FIXTURE_JOB.replace("https://gitea.example.test", &base);
+    let cfg: JobConfig = serde_json::from_str(&job).unwrap();
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let err = register_runner_with_backoff(&http, &cfg, "T", 1, std::time::Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert!(err.to_string().contains("could not reach"), "{err}");
+}
+
+#[test]
+fn http_client_has_bounded_timeouts() {
+    // `reqwest::Client` does not expose its timeout config, so assert the
+    // exported constants are the intended bounded values (the launcher builds
+    // its client via `build_http_client`, which applies them).
+    assert_eq!(HTTP_TIMEOUT, std::time::Duration::from_secs(20));
+    assert_eq!(HTTP_CONNECT_TIMEOUT, std::time::Duration::from_secs(10));
+    assert!(HTTP_CONNECT_TIMEOUT <= HTTP_TIMEOUT);
+    assert!(REGISTER_MAX_ATTEMPTS >= 2 && REGISTER_MAX_ATTEMPTS <= 3);
+    assert!(build_http_client().is_ok());
 }
 
 #[test]
