@@ -5,6 +5,11 @@
 //!   systemd unit state + Forgejo org jobs + repo map + host MemAvailable
 //!   → stop stale/vanished units, admit waiting jobs, sweep orphan runners
 //!   and stale job dirs.
+//!
+//! Systemd is talked to directly over the system bus (zbus): `Manager.ListUnits`
+//! + unit `ActiveEnterTimestampMonotonic` properties for the unit state,
+//! `Manager.StartUnit`/`StopUnit` (mode `replace`) to manage instances. No
+//! `systemctl` subprocess is spawned.
 
 use anyhow::{anyhow, bail, Context, Result};
 use fegies_ci_dispatch::dispatch::*;
@@ -67,75 +72,164 @@ fn resolve_credentials_dir(opts: &Opts) -> Result<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Systemd queries
+// Systemd D-Bus manager calls (org.freedesktop.systemd1)
 // ---------------------------------------------------------------------------
 
-async fn systemctl(args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("systemctl")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("cannot run systemctl {}", args.join(" ")))?;
-    if !out.status.success() {
-        bail!(
-            "systemctl {} failed ({}): {}",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+const SYSTEMD_DEST: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const SYSTEMD_MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
+const SYSTEMD_UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
+const DBUS_PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+/// systemd's journal/transaction mode for StartUnit/StopUnit.
+const SYSTEMD_JOB_MODE: &str = "replace";
+
+/// One `Manager.ListUnits()` row: `(name, description, load_state,
+/// active_state, sub_state, following, unit_path, job_id, job_type, job_path)`
+/// — signature `a(ssssssouso)`. Fields other than name/load/active/path are
+/// decoded (the tuple must match the signature exactly) and dropped.
+#[derive(Debug, serde::Deserialize, zbus::zvariant::Type)]
+#[zbus(signature = "(ssssssouso)")]
+#[allow(dead_code)]
+struct ListUnitsRow(
+    String,                             // name
+    String,                             // description
+    String,                             // load_state
+    String,                             // active_state
+    String,                             // sub_state
+    String,                             // following
+    zbus::zvariant::OwnedObjectPath,    // unit_path
+    u32,                                // job_id
+    String,                             // job_type
+    zbus::zvariant::OwnedObjectPath,    // job_path
+);
+
+/// D-Bus `org.freedesktop.systemd1.Manager` calls used by the dispatcher.
+fn require_conn(conn: &Option<zbus::Connection>) -> Result<&zbus::Connection> {
+    conn.as_ref()
+        .ok_or_else(|| anyhow!("systemd unavailable (no system bus connection)"))
 }
 
-/// Query `fegies-ci-pool@*.service` units. `None` when systemd cannot be
-/// queried (callers skip unit-dependent sweeps).
-async fn list_pool_units() -> Option<Vec<UnitInfo>> {
-    let list = match systemctl(&[
-        "list-units",
-        "--type=service",
-        "--all",
-        "--plain",
-        "--no-legend",
-        POOL_UNIT_PATTERN,
-    ])
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("fegies-ci: dispatch: error: systemctl list-units: {e:#}");
-            return None;
-        }
-    };
-    let mut units: Vec<UnitInfo> = list
-        .lines()
-        .filter_map(parse_list_units_line)
+/// Call the single-value-returning `Manager.StartUnit`/`StopUnit` methods:
+/// returns the job object path from the reply.
+async fn manager_unit_job(
+    conn: &zbus::Connection,
+    method: &str,
+    unit: &str,
+) -> Result<zbus::zvariant::OwnedObjectPath> {
+    let reply = conn
+        .call_method(
+            Some(SYSTEMD_DEST),
+            SYSTEMD_PATH,
+            Some(SYSTEMD_MANAGER_IFACE),
+            method,
+            &(unit, SYSTEMD_JOB_MODE),
+        )
+        .await
+        .with_context(|| format!("D-Bus {SYSTEMD_MANAGER_IFACE}.{method}({unit}) failed"))?;
+    let body = reply.body();
+    body.deserialize::<zbus::zvariant::OwnedObjectPath>()
+        .with_context(|| format!("cannot decode reply of {SYSTEMD_MANAGER_IFACE}.{method}"))
+}
+
+/// Query `Manager.ListUnits()` and fetch `ActiveEnterTimestampMonotonic` for
+/// each loaded pool unit. Returns `Err` when systemd cannot be queried
+/// (callers skip unit-dependent sweeps and log the error rate-limited).
+/// `Ok((units, warning))` where `warning` is `Some` if a property fetch
+/// failed (to be logged rate-limited, not per tick).
+async fn list_pool_units(
+    conn: &Option<zbus::Connection>,
+) -> Result<(Vec<UnitInfo>, Option<String>)> {
+    let conn = require_conn(conn).context("list units")?;
+    let reply = conn
+        .call_method(
+            Some(SYSTEMD_DEST),
+            SYSTEMD_PATH,
+            Some(SYSTEMD_MANAGER_IFACE),
+            "ListUnits",
+            &(),
+        )
+        .await
+        .with_context(|| format!("list units: D-Bus {SYSTEMD_MANAGER_IFACE}.ListUnits failed"))?;
+    let raw: Vec<ListUnitsRow> = reply
+        .body()
+        .deserialize::<Vec<ListUnitsRow>>()
+        .context("list units: cannot decode ListUnits reply")?;
+    let rows: Vec<UnitRow> = raw
+        .into_iter()
+        .map(|r| UnitRow {
+            name: r.0,
+            load_state: r.2,
+            active_state: r.3,
+            unit_path: r.6.to_string(),
+        })
         .collect();
-    if units.is_empty() {
-        return Some(units);
-    }
-    match systemctl(&[
-        "show",
-        "--no-pager",
-        "--property=Id,ActiveState,ActiveEnterTimestampMonotonic",
-        POOL_UNIT_PATTERN,
-    ])
-    .await
-    {
-        Ok(stdout) => {
-            // Match blocks to units strictly by their `Id=` field; never zip
-            // by position (partial/extra blocks or blank lines would misassign
-            // another unit's start time).
-            let blocks = parse_show_blocks(&stdout);
-            apply_show_blocks(&mut units, &blocks);
+    // Only loaded pool units need their start timestamp (`not-found`/masked
+    // rows have no loaded unit to query, and fetching them would warn every
+    // tick); fetch per unit by object path and key the result by path so
+    // timestamps can never be misassigned across units. A failed fetch leaves
+    // that unit without a start time (the `first_seen` fallback clock handles it).
+    let pool_paths: HashSet<String> = rows
+        .iter()
+        .filter(|r| {
+            r.load_state == "loaded"
+                && r.name.starts_with(POOL_UNIT_PREFIX)
+                && r.name.ends_with(".service")
+        })
+        .map(|r| r.unit_path.clone())
+        .collect();
+    let mut timestamps: HashMap<String, u64> = HashMap::new();
+    let mut warning: Option<String> = None;
+    for path in pool_paths {
+        match property_get_unit_u64(conn, &path, "ActiveEnterTimestampMonotonic").await {
+            Ok(v) => {
+                timestamps.insert(path, v);
+            }
+            Err(e) => {
+                warning = Some(format!(
+                    "warning: cannot fetch ActiveEnterTimestampMonotonic for {path} (unit start time unavailable): {e:#}"
+                ));
+            }
         }
-        Err(e) => {
-            eprintln!(
-                "fegies-ci: dispatch: warning: systemctl show failed (unit start times unavailable): {e:#}"
-            );
-        }
     }
-    Some(units)
+    Ok((pool_units_from_rows(&rows, &timestamps), warning))
+}
+
+/// `org.freedesktop.DBus.Properties.Get(org.freedesktop.systemd1.Unit, prop)`
+/// on a unit object, decoded as `u64` (signature `t`).
+async fn property_get_unit_u64(conn: &zbus::Connection, unit_path: &str, prop: &str) -> Result<u64> {
+    let reply = conn
+        .call_method(
+            Some(SYSTEMD_DEST),
+            unit_path,
+            Some(DBUS_PROPERTIES_IFACE),
+            "Get",
+            &(SYSTEMD_UNIT_IFACE, prop),
+        )
+        .await
+        .with_context(|| format!("Properties.Get({prop}) on {unit_path} failed"))?;
+    let body = reply.body();
+    let value: zbus::zvariant::Value<'_> = body
+        .deserialize()
+        .with_context(|| format!("cannot decode Properties.Get({prop}) reply"))?;
+    value
+        .downcast::<u64>()
+        .map_err(|e| anyhow!("unexpected type for {prop}: {e}"))
+}
+
+/// D-Bus `Manager.StartUnit(unit, "replace")`.
+async fn start_unit(conn: &Option<zbus::Connection>, unit: &str) -> Result<()> {
+    let conn = require_conn(conn)?;
+    let job = manager_unit_job(conn, "StartUnit", unit).await?;
+    eprintln!("fegies-ci: dispatch: start {unit} queued as job {job}");
+    Ok(())
+}
+
+/// D-Bus `Manager.StopUnit(unit, "replace")`.
+async fn stop_unit(conn: &Option<zbus::Connection>, unit: &str) -> Result<()> {
+    let conn = require_conn(conn)?;
+    let job = manager_unit_job(conn, "StopUnit", unit).await?;
+    eprintln!("fegies-ci: dispatch: stop {unit} queued as job {job}");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -177,12 +271,27 @@ fn self_host_info(uptime_secs: Option<u64>, mem_avail_mib: Option<u64>) -> HostI
 // D-Bus UnitRemoved watcher (async zbus task → tokio mpsc; non-fatal)
 // ---------------------------------------------------------------------------
 
-/// Spawn the watcher on the current-thread tokio runtime. Connection and
-/// subscription happen inside the task so a D-Bus failure is logged once and
-/// the dispatcher keeps running poll-only.
-fn spawn_dbus_watcher(tx: tokio::sync::mpsc::Sender<String>) {
+/// Connect to the system bus once at startup. `None` when the bus is
+/// unavailable: the dispatcher then runs poll-only and manager calls fail
+/// gracefully (unit listing `None` → unit-dependent sweeps skipped).
+async fn connect_system_bus() -> Option<zbus::Connection> {
+    match zbus::Connection::system().await {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!(
+                "fegies-ci: dispatch: warning: cannot connect to the system bus ({e:#}); continuing poll-only (systemd manager calls unavailable)"
+            );
+            None
+        }
+    }
+}
+
+/// Spawn the watcher on the current-thread tokio runtime, sharing the
+/// startup system bus connection. Subscription happens inside the task so a
+/// failure is logged once and the dispatcher keeps running poll-only.
+fn spawn_dbus_watcher(conn: zbus::Connection, tx: tokio::sync::mpsc::Sender<String>) {
     tokio::spawn(async move {
-        if let Err(e) = dbus_watcher(tx).await {
+        if let Err(e) = dbus_watcher(&conn, tx).await {
             eprintln!(
                 "fegies-ci: dispatch: warning: D-Bus UnitRemoved watcher unavailable ({e:#}); continuing poll-only"
             );
@@ -190,15 +299,12 @@ fn spawn_dbus_watcher(tx: tokio::sync::mpsc::Sender<String>) {
     });
 }
 
-async fn dbus_watcher(tx: tokio::sync::mpsc::Sender<String>) -> Result<()> {
+async fn dbus_watcher(conn: &zbus::Connection, tx: tokio::sync::mpsc::Sender<String>) -> Result<()> {
     use futures_lite::StreamExt;
     use zbus::message::Type;
     use zbus::match_rule::MatchRule;
-    use zbus::{Connection, MessageStream};
+    use zbus::MessageStream;
 
-    let conn = Connection::system()
-        .await
-        .context("cannot connect to the system bus")?;
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface("org.freedesktop.systemd1.Manager")
@@ -208,7 +314,7 @@ async fn dbus_watcher(tx: tokio::sync::mpsc::Sender<String>) -> Result<()> {
         .path("/org/freedesktop/systemd1")
         .context("cannot build match rule")?
         .build();
-    let mut stream = MessageStream::for_match_rule(rule, &conn, Some(64))
+    let mut stream = MessageStream::for_match_rule(rule, conn, Some(64))
         .await
         .context("cannot subscribe to org.freedesktop.systemd1.Manager.UnitRemoved")?;
     while let Some(msg) = stream.next().await {
@@ -237,6 +343,9 @@ async fn dbus_watcher(tx: tokio::sync::mpsc::Sender<String>) -> Result<()> {
 
 struct Dispatch {
     cfg: DispatchConfig,
+    /// Shared system bus connection (watcher + systemd manager calls); `None`
+    /// when the bus was unavailable at startup (poll-only, manager calls fail).
+    dbus: Option<zbus::Connection>,
     http: reqwest::Client,
     token: String,
     repo_map: HashMap<i64, String>,
@@ -296,7 +405,18 @@ impl Dispatch {
     }
 
     async fn reconcile(&mut self, _tick: u64) {
-        let units = list_pool_units().await;
+        let units = match list_pool_units(&self.dbus).await {
+            Ok((u, warning)) => {
+                if let Some(msg) = warning {
+                    self.log_rate_limited("unit-prop-fetch", 60, msg);
+                }
+                Some(u)
+            }
+            Err(e) => {
+                self.log_rate_limited("list-units", 60, format!("error: {e:#}"));
+                None
+            }
+        };
         // MemAvailable unavailable → 0 MiB (admission blocked) but maintenance
         // sweeps keep running; never abort the whole tick.
         let host = host_info();
@@ -475,8 +595,8 @@ impl Dispatch {
                         match write_job_dir(&self.cfg.statedir, &self.cfg, &inst) {
                             Ok(_) => {
                                 let unit = format!("{POOL_UNIT_PREFIX}{instance}.service");
-                                match systemctl(&["start", &unit]).await {
-                                    Ok(_) => {
+                                match start_unit(&self.dbus, &unit).await {
+                                    Ok(()) => {
                                         started_instances.push(instance.clone());
                                         eprintln!("fegies-ci: dispatch: started {unit}")
                                     }
@@ -500,8 +620,8 @@ impl Dispatch {
                 },
                 Action::StopUnit { ref instance, .. } => {
                     let unit = format!("{POOL_UNIT_PREFIX}{instance}.service");
-                    match systemctl(&["stop", &unit]).await {
-                        Ok(_) => eprintln!("fegies-ci: dispatch: {}", action.describe()),
+                    match stop_unit(&self.dbus, &unit).await {
+                        Ok(()) => eprintln!("fegies-ci: dispatch: {}", action.describe()),
                         Err(e) => self.log_rate_limited(
                             &format!("stop-{instance}"),
                             30,
@@ -601,11 +721,15 @@ async fn run() -> Result<()> {
         cfg.dry_run
     );
 
+    let dbus = connect_system_bus().await;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-    spawn_dbus_watcher(tx);
+    if let Some(conn) = &dbus {
+        spawn_dbus_watcher(conn.clone(), tx);
+    }
 
     let mut d = Dispatch {
         cfg,
+        dbus,
         http,
         token,
         repo_map: HashMap::new(),

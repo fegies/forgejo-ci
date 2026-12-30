@@ -7,7 +7,7 @@
 #   fegies-ci-pool-dispatch.service        (User=fegies-ci-pool, polls
 #                                           GET /orgs/{org}/actions/runners/jobs,
 #                                           D-Bus UnitRemoved wake-ups, polkit-
-#                                           granted systemctl start/stop of
+#                                           granted D-Bus StartUnit/StopUnit of
 #                                           fegies-ci-pool@*.service)
 #     └─ fegies-ci-pool@<repo>.<handle>.service   (template, one instance
 #                                                 per job, qemu is PID 1)
@@ -488,7 +488,7 @@ in
         ];
         # /dev/kvm is required — PrivateDevices must stay off. The slot needs
         # no polkit grant: it runs as fegies-ci-pool and never calls
-        # systemctl (the dispatcher does).
+        # systemd (the dispatcher does, over D-Bus).
       };
     };
 
@@ -505,10 +505,9 @@ in
         "fegies-ci-nested-kvm-check.service"
       ];
 
-      # systemd is the only external tool: `systemctl start/stop` on
-      # fegies-ci-pool@*.service (granted by the polkit rule below).
-      path = [ config.systemd.package ];
-
+      # No external tools needed: the dispatcher talks to systemd directly
+      # over the system bus (D-Bus StartUnit/StopUnit, granted by the polkit
+      # rule below).
       unitConfig = {
         # Long-running poll loop: never wedge on a start limit.
         StartLimitIntervalSec = 0;
@@ -555,8 +554,8 @@ in
         ReadWritePaths = [
           statedir
         ];
-        # Needs to talk to systemd over the system bus (D-Bus UnitRemoved
-        # watcher + org.freedesktop.systemd1 manage-units via polkit).
+        # Needs to talk to systemd over the system bus (D-Bus Manager.ListUnits,
+        # UnitRemoved watcher, and StartUnit/StopUnit via polkit).
       };
     };
 

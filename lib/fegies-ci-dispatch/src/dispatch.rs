@@ -443,7 +443,9 @@ pub fn parse_runners_response(body: &str) -> Result<Vec<RunnerRow>> {
 // State inputs
 // ---------------------------------------------------------------------------
 
-/// Systemd unit state, from `systemctl list-units` + `systemctl show`.
+/// Systemd unit state, from D-Bus
+/// `org.freedesktop.systemd1.Manager.ListUnits` (+ the unit's
+/// `ActiveEnterTimestampMonotonic` property).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitInfo {
     pub instance: String,
@@ -465,152 +467,62 @@ impl UnitInfo {
     }
 }
 
-fn parse_monotonic_or_zero(v: &str) -> Option<u64> {
-    let n: u64 = v.trim().parse().ok()?;
-    if n == 0 {
-        None
-    } else {
-        Some(n)
-    }
-}
-
 /// Unit-name prefix of a per-job pool instance (`fegies-ci-pool@<instance>.service`).
 pub const POOL_UNIT_PREFIX: &str = "fegies-ci-pool@";
-pub const POOL_UNIT_PATTERN: &str = "fegies-ci-pool@*.service";
 
-/// Parse one line of `systemctl list-units --all --plain --no-legend` output:
-/// `<unit> <load> <active> <sub> [description...]`.
-pub fn parse_list_units_line(line: &str) -> Option<UnitInfo> {
-    let mut it = line.split_whitespace();
-    let unit = it.next()?;
-    let load = it.next()?;
-    let active = it.next()?;
-    let _sub = it.next()?;
-    // Tolerate a status bullet if present (`● unit ...`). It is stripped from
-    // the *unit* token only, so columns stay aligned.
-    let unit = unit.strip_prefix('●').unwrap_or(unit);
-    if load != "loaded" && load != "not-found" {
-        return None;
-    }
-    let instance = unit
-        .strip_prefix(POOL_UNIT_PREFIX)?
-        .strip_suffix(".service")?;
-    let inst = Instance::parse(instance).ok()?;
-    Some(UnitInfo {
-        instance: instance.to_string(),
-        repo: inst.repo,
-        handle: inst.handle,
-        active_state: active.to_string(),
-        start_mono_us: None,
-    })
+/// One row of `org.freedesktop.systemd1.Manager.ListUnits()`:
+/// `(name, description, load_state, active_state, sub_state, following,
+///   unit_path, job_id, job_type, job_path)`.
+/// The caller decodes the D-Bus struct into this type and drops the fields
+/// that are not needed for pool reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitRow {
+    /// Unit name, e.g. `fegies-ci-pool@alpha.h-1.service`.
+    pub name: String,
+    /// `loaded`, `not-found`, `error`, ...
+    pub load_state: String,
+    /// `active`, `activating`, `deactivating`, `failed`, `inactive`, ...
+    pub active_state: String,
+    /// D-Bus object path of the unit (`/org/freedesktop/systemd1/unit/...`).
+    pub unit_path: String,
 }
 
-/// Parsed block of `systemctl show` output for one unit.
+/// Convert `Manager.ListUnits()` rows into pool `UnitInfo`s, attaching
+/// `ActiveEnterTimestampMonotonic` (monotonic microseconds, 0 → unknown) from
+/// `timestamps` keyed by unit object path.
 ///
-/// `systemctl show --no-pager --property=Id,ActiveState,ActiveEnterTimestampMonotonic
-/// fegies-ci-pool@*.service` prints one `<Prop>=<value>` block per unit,
-/// separated by a blank line (and may echo `<TimestampMonotonic=...>` lines).
-/// Properties are recognized on their exact names; a duplicate property
-/// within a block (e.g. repeated `Id=` after a reload) overwrites the
-/// previous value in the same block, and unknown lines are ignored.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ShowBlock {
-    /// `Id=` value as printed (`fegies-ci-pool@<instance>.service` or
-    /// `<instance>.service`); canonicalized to the systemd unit name.
-    pub instance: Option<String>,
-    pub active_state: Option<String>,
-    pub start_mono_us: Option<u64>,
-}
-
-impl ShowBlock {
-    /// Canonical unit name (`fegies-ci-pool@<instance>.service`) from `Id=`.
-    pub fn unit_name(&self) -> Option<String> {
-        let id = self.instance.as_deref()?;
-        if id.is_empty() {
-            return None;
-        }
-        if id.starts_with(POOL_UNIT_PREFIX) && id.ends_with(".service") {
-            Some(id.to_string())
-        } else if id.ends_with(".service") {
-            Some(format!("{POOL_UNIT_PREFIX}{id}"))
-        } else {
-            Some(format!("{POOL_UNIT_PREFIX}{id}.service"))
-        }
-    }
-
-    /// Instance name (`<repo>.<handle>`) from `Id=` when it parses.
-    pub fn instance_name(&self) -> Option<String> {
-        let unit = self.unit_name()?;
-        let inst = unit
-            .strip_prefix(POOL_UNIT_PREFIX)?
-            .strip_suffix(".service")?;
-        Instance::parse(inst).ok()?;
-        Some(inst.to_string())
-    }
-}
-
-pub fn parse_show_blocks(stdout: &str) -> Vec<ShowBlock> {
-    let mut blocks: Vec<ShowBlock> = Vec::new();
-    let mut cur = ShowBlock::default();
-    let mut have = false;
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            if have {
-                blocks.push(std::mem::take(&mut cur));
-                have = false;
+/// Rows are filtered to `fegies-ci-pool@<instance>.service` with a load state
+/// of `loaded`/`not-found` whose instance parses as `<repo>.<handle>`; other
+/// units (including malformed pool instance names) are ignored. `not-found`
+/// rows have no timestamp entry (`start_mono_us == None`) → the planner's
+/// `first_seen` fallback clock applies.
+pub fn pool_units_from_rows(
+    rows: &[UnitRow],
+    timestamps: &HashMap<String, u64>,
+) -> Vec<UnitInfo> {
+    rows.iter()
+        .filter_map(|row| {
+            if row.load_state != "loaded" && row.load_state != "not-found" {
+                return None;
             }
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("Id=") {
-            cur.instance = Some(v.trim().to_string());
-            have = true;
-        } else if let Some(v) = line.strip_prefix("ActiveState=") {
-            cur.active_state = Some(v.trim().to_string());
-            have = true;
-        } else if let Some(v) = line
-            .strip_prefix("ActiveEnterTimestampMonotonic=")
-            .or_else(|| line.strip_prefix("<TimestampMonotonic="))
-        {
-            cur.start_mono_us = parse_monotonic_or_zero(v);
-            have = true;
-        }
-    }
-    if have {
-        blocks.push(cur);
-    }
-    blocks
-}
-
-/// Attach `systemctl show` blocks to listed units, matching strictly by the
-/// block's `Id=` field. Blocks without a parseable `Id=`, or whose `Id=` is
-/// not among the listed units, are ignored (never zipped by position). If
-/// several blocks name the same unit, the last one wins (or merges).
-pub fn apply_show_blocks(units: &mut [UnitInfo], blocks: &[ShowBlock]) {
-    for b in blocks {
-        let Some(unit_name) = b.unit_name() else {
-            continue;
-        };
-        let Some(u) = units
-            .iter_mut()
-            .find(|u| format!("{POOL_UNIT_PREFIX}{}.service", u.instance) == unit_name)
-        else {
-            continue;
-        };
-        merge_show(u, b);
-    }
-}
-
-/// Merge a `systemctl show` block's fields into a listed unit.
-pub fn merge_show(unit: &mut UnitInfo, block: &ShowBlock) {
-    if let Some(s) = &block.active_state {
-        if !s.is_empty() {
-            unit.active_state = s.clone();
-        }
-    }
-    if unit.start_mono_us.is_none() {
-        unit.start_mono_us = block.start_mono_us;
-    }
+            let instance = row
+                .name
+                .strip_prefix(POOL_UNIT_PREFIX)?
+                .strip_suffix(".service")?;
+            let inst = Instance::parse(instance).ok()?;
+            let start_mono_us = timestamps
+                .get(&row.unit_path)
+                .copied()
+                .filter(|&us| us != 0);
+            Some(UnitInfo {
+                instance: instance.to_string(),
+                repo: inst.repo,
+                handle: inst.handle,
+                active_state: row.active_state.clone(),
+                start_mono_us,
+            })
+        })
+        .collect()
 }
 
 /// Read `MemAvailable` from `/proc/meminfo`-shaped text, in MiB.
@@ -660,9 +572,9 @@ pub enum StopReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// `systemctl start fegies-ci-pool@<instance>.service`
+    /// D-Bus `Manager.StartUnit(fegies-ci-pool@<instance>.service, "replace")`
     StartUnit { instance: String },
-    /// `systemctl stop fegies-ci-pool@<instance>.service`
+    /// D-Bus `Manager.StopUnit(fegies-ci-pool@<instance>.service, "replace")`
     StopUnit { instance: String, reason: StopReason },
     /// `DELETE /api/v1/orgs/{org}/actions/runners/{id}`
     DeleteRunner { id: String, name: String },
@@ -674,7 +586,7 @@ impl Action {
     pub fn describe(&self) -> String {
         match self {
             Action::StartUnit { instance } => format!(
-                "start fegies-ci-pool@{instance}.service (systemctl start)"
+                "start fegies-ci-pool@{instance}.service (D-Bus StartUnit)"
             ),
             Action::StopUnit { instance, reason } => match reason {
                 StopReason::StaleClaim => format!(
@@ -695,7 +607,7 @@ impl Action {
 /// Everything the decision table needs for one tick.
 #[derive(Debug, Clone)]
 pub struct TickState {
-    /// Unit list; `None` when `systemctl list-units` failed (sweeps needing it
+    /// Unit list; `None` when the D-Bus unit listing failed (sweeps needing it
     /// are skipped, never done blind).
     pub units: Option<Vec<UnitInfo>>,
     pub jobs: Vec<JobRow>,
@@ -718,7 +630,7 @@ pub struct TickState {
     /// Dispatcher-tracked first-seen instant (monotonic seconds) for unit
     /// instances still waiting for a claim. Used as the stale-claim clock
     /// when systemd's `ActiveEnterTimestampMonotonic` is unavailable (or the
-    /// `systemctl show` call failed), so stale units still stop eventually.
+    /// property fetch failed), so stale units still stop eventually.
     pub first_seen_secs: HashMap<String, u64>,
 }
 
@@ -865,7 +777,7 @@ pub fn plan(
                 // Claim clock: systemd's `ActiveEnterTimestampMonotonic` when
                 // available; otherwise fall back to the dispatcher-tracked
                 // first-seen instant (so stale units still stop even when
-                // `systemctl show` failed or the timestamp is missing/0).
+                // start timestamp could not be fetched or is missing/0).
                 let age = match u.start_mono_us {
                     Some(start) => {
                         let started_secs = start / 1_000_000;
@@ -894,7 +806,7 @@ pub fn plan(
                     out.vanished_handles.insert(u.handle.clone());
                 } else {
                     // Carry the dispatcher-tracked first-seen clock forward
-                    // for every live waiting unit, so a later `systemctl show`
+                    // for every live waiting unit, so a later timestamp fetch
                     // failure (or missing ActiveEnterTimestampMonotonic) still
                     // has an accurate age instead of restarting the timeout.
                     out.next_first_seen.insert(

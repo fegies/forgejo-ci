@@ -230,59 +230,55 @@ fn parse_repos_and_runners_shapes() {
     assert_eq!(wrapped2[0].id_string().as_deref(), Some("10"));
 }
 
+fn unit_row(name: &str, load_state: &str, active_state: &str, unit_path: &str) -> UnitRow {
+    UnitRow {
+        name: name.to_string(),
+        load_state: load_state.to_string(),
+        active_state: active_state.to_string(),
+        unit_path: unit_path.to_string(),
+    }
+}
+
 #[test]
-fn list_units_line_and_show_blocks() {
-    let u = parse_list_units_line(
-        "fegies-ci-pool@alpha.h-1.service loaded active running fegies-ci pool",
-    )
-    .unwrap();
-    assert_eq!(u.instance, "alpha.h-1");
+fn list_units_rows_map_to_pool_units() {
+    let path1 = "/org/freedesktop/systemd1/unit/fegies_2dci_2dpool_40alpha_2eh_2d1_2eservice";
+    let path2 = "/org/freedesktop/systemd1/unit/fegies_2dci_2dpool_40alpha_2eh_2d2_2eservice";
+    let path4 = "/org/freedesktop/systemd1/unit/fegies_2dci_2dpool_40beta_2eh_2d4_2eservice";
+    let rows = vec![
+        unit_row("fegies-ci-pool@alpha.h-1.service", "loaded", "active", path1),
+        unit_row("fegies-ci-pool@alpha.h-2.service", "loaded", "failed", path2),
+        unit_row("other@alpha.h.service", "loaded", "active", "/org/other"),
+        unit_row("fegies-ci-pool@bogus.service", "loaded", "active", "/org/bogus"),
+        unit_row("fegies-ci-pool@beta.h-3.service", "masked", "inactive", "/org/masked"),
+        unit_row("fegies-ci-pool@beta.h-4.service", "not-found", "activating", path4),
+    ];
+    let timestamps = HashMap::from([
+        (path1.to_string(), 123_456_000u64),
+        (path2.to_string(), 0u64),
+        // path4 absent → None
+    ]);
+    let units = pool_units_from_rows(&rows, &timestamps);
+    let instances: Vec<&str> = units.iter().map(|u| u.instance.as_str()).collect();
+    assert_eq!(instances, vec!["alpha.h-1", "alpha.h-2", "beta.h-4"]);
+
+    let u = &units[0];
     assert_eq!(u.repo, "alpha");
     assert_eq!(u.handle, "h-1");
     assert_eq!(u.active_state, "active");
+    assert_eq!(u.start_mono_us, Some(123_456_000));
     assert!(u.is_live());
 
-    let f = parse_list_units_line(
-        "fegies-ci-pool@alpha.h-2.service loaded failed failed fegies-ci pool",
-    )
-    .unwrap();
+    let f = &units[1];
+    assert_eq!(f.repo, "alpha");
+    assert_eq!(f.handle, "h-2");
+    assert_eq!(f.active_state, "failed");
+    assert_eq!(f.start_mono_us, None); // monotonic 0 → unknown
     assert!(!f.is_live());
 
-    assert!(parse_list_units_line("other@alpha.h.service loaded active running x").is_none());
-    assert!(parse_list_units_line("fegies-ci-pool@bogus.service loaded active running x").is_none());
-
-    // `--plain` usually omits the status bullet; when present tolerate it.
-    let with_bullet = parse_list_units_line(
-        "● fegies-ci-pool@beta.h-3.service loaded active exiting desc",
-    );
-    if let Some(d) = with_bullet {
-        assert_eq!(d.instance, "beta.h-3");
-    }
-    let d2 = parse_list_units_line(
-        "fegies-ci-pool@beta.h-4.service loaded activating auto-restart desc",
-    )
-    .unwrap();
-    assert_eq!(d2.active_state, "activating");
-    assert!(d2.is_live());
-
-    let show = "Id=fegies-ci-pool@alpha.h-1.service\nActiveState=active\nActiveEnterTimestampMonotonic=123456000\n\nId=fegies-ci-pool@alpha.h-2.service\nActiveState=inactive\nActiveEnterTimestampMonotonic=0\n";
-    let blocks = parse_show_blocks(show);
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0].instance.as_deref(), Some("fegies-ci-pool@alpha.h-1.service"));
-    assert_eq!(blocks[0].start_mono_us, Some(123_456_000));
-    assert_eq!(blocks[1].active_state.as_deref(), Some("inactive"));
-    assert_eq!(blocks[1].start_mono_us, None);
-
-    // Variant with <TimestampMonotonic= prefix and no Id.
-    let show2 = "<TimestampMonotonic=9000000\n";
-    let b2 = parse_show_blocks(show2);
-    assert_eq!(b2.len(), 1);
-    assert_eq!(b2[0].start_mono_us, Some(9_000_000));
-    assert_eq!(b2[0].instance, None);
-
-    let mut u2 = u.clone();
-    merge_show(&mut u2, &blocks[0]);
-    assert_eq!(u2.start_mono_us, Some(123_456_000));
+    let d = &units[2];
+    assert_eq!(d.active_state, "activating");
+    assert_eq!(d.start_mono_us, None); // missing timestamp → None
+    assert!(d.is_live());
 }
 
 #[test]
@@ -706,7 +702,7 @@ fn disk_sweep_policy() {
         .collect();
     assert_eq!(removed, vec!["alpha.old", "beta.failed"]);
 
-    // systemctl failure (units None) → skip the disk sweep.
+    // D-Bus unit listing failure (units None) → skip the disk sweep.
     let mut st_none = st;
     st_none.units = None;
     let out = plan_(&cfg, &st_none, &mut HashMap::new());
@@ -715,7 +711,7 @@ fn disk_sweep_policy() {
 
 #[test]
 fn action_descriptions_are_readable() {
-    assert!(Action::StartUnit { instance: "a.h".into() }.describe().contains("systemctl start"));
+    assert!(Action::StartUnit { instance: "a.h".into() }.describe().contains("StartUnit"));
     assert!(Action::StopUnit { instance: "a.h".into(), reason: StopReason::StaleClaim }
         .describe()
         .contains("stale claim"));
@@ -1172,8 +1168,8 @@ fn orphan_sweep_deletes_positive_dead_dir_orphan_first_sweep() {
 #[test]
 fn stale_claim_falls_back_to_first_seen_clock() {
     let cfg = cfg_default(); // claim timeout 60s, alpha 1 slot
-    // Unit listed without a systemd start timestamp (systemctl show failed or
-    // ActiveEnterTimestampMonotonic missing/0).
+    // Unit listed without a systemd start timestamp (timestamp property fetch
+    // failed or ActiveEnterTimestampMonotonic missing/0).
     let mut st = base_state();
     st.now_secs = 5_000;
     st.units = Some(vec![unit("alpha.stuck", "active", None)]);
@@ -1207,51 +1203,41 @@ fn stale_claim_falls_back_to_first_seen_clock() {
 }
 
 // ---------------------------------------------------------------------------
-// systemctl show multi-block parsing (no positional zip)
+// ListUnits row timestamp association (by unit object path, no positional zip)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn parse_show_blocks_duplicate_id_and_apply_by_id() {
-    // Duplicate Id= lines within one block: last wins; blank lines reset.
-    let show = "Id=fegies-ci-pool@alpha.a.service\nId=fegies-ci-pool@beta.b.service\nActiveState=active\nActiveEnterTimestampMonotonic=5000000\n\nId=fegies-ci-pool@alpha.a.service\nActiveState=activating\nActiveEnterTimestampMonotonic=9000000\n\nActiveState=active\nActiveEnterTimestampMonotonic=123\n";
-    let blocks = parse_show_blocks(show);
-    assert_eq!(blocks.len(), 3);
-    assert_eq!(blocks[0].instance.as_deref(), Some("fegies-ci-pool@beta.b.service"));
-    assert_eq!(blocks[0].start_mono_us, Some(5_000_000));
-    assert_eq!(blocks[1].instance.as_deref(), Some("fegies-ci-pool@alpha.a.service"));
-    assert_eq!(blocks[1].active_state.as_deref(), Some("activating"));
-    assert_eq!(blocks[2].instance, None); // no Id → ignored
-
-    // Apply only matches by Id; blocks for unknown units are ignored, and
-    // order does not matter (no positional zip on partial/extra blocks).
-    let mut units = vec![
-        unit("alpha.a", "active", None),
-        unit("beta.b", "active", None),
+fn list_units_timestamps_match_by_unit_path() {
+    // Timestamps are keyed by unit object path: a row with no timestamp entry
+    // (or another unit's path) gets None; order/duplicates in the map don't
+    // leak one unit's start time onto another.
+    let pa = "/org/freedesktop/systemd1/unit/a";
+    let pb = "/org/freedesktop/systemd1/unit/b";
+    let rows = vec![
+        unit_row("fegies-ci-pool@alpha.a.service", "loaded", "active", pa),
+        unit_row("fegies-ci-pool@beta.b.service", "loaded", "deactivating", pb),
+        unit_row("fegies-ci-pool@beta.c.service", "loaded", "active", "/org/missing"),
     ];
-    apply_show_blocks(&mut units, &blocks);
+    let timestamps = HashMap::from([
+        (pb.to_string(), 42u64),
+        (pa.to_string(), 9_000_000u64),
+        ("/org/unrelated".to_string(), 777u64),
+    ]);
+    let units = pool_units_from_rows(&rows, &timestamps);
+    assert_eq!(units.len(), 3);
     assert_eq!(units[0].instance, "alpha.a");
-    assert_eq!(units[0].active_state, "activating");
     assert_eq!(units[0].start_mono_us, Some(9_000_000));
     assert_eq!(units[1].instance, "beta.b");
-    assert_eq!(units[1].start_mono_us, Some(5_000_000));
+    assert_eq!(units[1].active_state, "deactivating");
+    assert_eq!(units[1].start_mono_us, Some(42));
+    assert_eq!(units[2].instance, "beta.c");
+    assert_eq!(units[2].start_mono_us, None);
 
-    // One block only (count mismatch): only its own unit is updated.
-    let mut units2 = vec![
-        unit("alpha.a", "active", None),
-        unit("beta.b", "active", None),
-    ];
-    let only_beta = parse_show_blocks("Id=fegies-ci-pool@beta.b.service\nActiveState=deactivating\nActiveEnterTimestampMonotonic=42\n");
-    apply_show_blocks(&mut units2, &only_beta);
-    assert_eq!(units2[0].active_state, "active");
-    assert_eq!(units2[0].start_mono_us, None);
-    assert_eq!(units2[1].active_state, "deactivating");
-    assert_eq!(units2[1].start_mono_us, Some(42));
-
-    // Canonicalized Id without the pool prefix is still matched.
-    let mut units3 = vec![unit("alpha.a", "active", None)];
-    let b = parse_show_blocks("Id=alpha.a.service\nActiveState=failed\n");
-    apply_show_blocks(&mut units3, &b);
-    assert_eq!(units3[0].active_state, "failed");
+    // A malformed pool instance name is dropped even with a timestamp.
+    let bad = vec![unit_row("fegies-ci-pool@alpha.a.service", "loaded", "active", pa)];
+    assert_eq!(pool_units_from_rows(&bad, &timestamps).len(), 1);
+    let bad = vec![unit_row("fegies-ci-pool@alphah.service", "loaded", "active", pa)];
+    assert!(pool_units_from_rows(&bad, &timestamps).is_empty());
 }
 
 // ---------------------------------------------------------------------------

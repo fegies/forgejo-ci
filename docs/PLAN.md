@@ -94,7 +94,7 @@ host (bare metal NixOS, /dev/kvm)
 │                                      orphan-runner DELETE + job-dir sweep
 │    └─ fegies-ci-pool@<repo>.<handle>.service   systemd template, one
 │       (started/stopped by dispatcher         instance per job, qemu PID 1
-│        via polkit-granted systemctl;         (RuntimeMaxSec 2h30m, no
+│        via polkit-granted D-Bus StartUnit/    (RuntimeMaxSec 2h30m, no
 │        no want-links, no autostart)          Restart — dispatcher retries)
 │        └─ ExecStart = fegies-ci-run %i  (Rust launcher, lib/fegies-ci-dispatch)
 │           1. read /var/lib/fegies-ci-pool/jobs/<repo>.<handle>/job.json
