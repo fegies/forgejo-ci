@@ -120,6 +120,7 @@
           qemu_kvm
           socat
           util-linux
+          e2fsprogs
           git
         ];
       };
@@ -141,6 +142,7 @@
             pkgs.qemu_kvm
             pkgs.socat
             pkgs.util-linux
+            pkgs.e2fsprogs
             pkgs.nix
             pkgs.git
           ]}:''${PATH:-}"
@@ -257,7 +259,8 @@
             "nixUpperDiskSize": "40G",
             "tmpDiskSize": "16G",
             "repoDiskSize": "8G",
-            "qemu": "qemu-system-x86_64"
+            "qemu": "qemu-system-x86_64",
+            "mkfs": "mkfs.ext4"
           }
           EOF_JSON
 
@@ -292,6 +295,9 @@
             || { echo "FAIL: ga socket must live in the job dir" >&2; exit 1; }
           grep -q "unix:$jobdir/monitor.sock" argv.txt \
             || { echo "FAIL: monitor socket must live in the job dir" >&2; exit 1; }
+          # explicit slirp nic (the guest uses static 10.0.2.15/24, no DHCP)
+          grep -q '^user,model=virtio-net-pci,net=10\.0\.2\.0/24,host=10\.0\.2\.2,dhcpstart=10\.0\.2\.15$' argv.txt \
+            || { echo "FAIL: -nic must be the explicit static slirp network (got: $(grep -A1 -- '^-nic$' argv.txt | tr '\n' ' '))" >&2; exit 1; }
           grep -qx -- '-enable-kvm' argv.txt
           grep -qx -- '-cpu' argv.txt
           grep -qx -- '-smp' argv.txt
@@ -732,9 +738,10 @@
                 { fegies.ci.runnerVm.enable = true; } # nestedKvmHostPassthrough default
               ];
             };
+            boolStr = b: if b then "true" else "false";
           in
           pkgs.runCommand "fegies-ci-vm-nested-kvm-guest-check" {
-            nativeBuildInputs = with pkgs; [ coreutils gnugrep zstd cpio ];
+            nativeBuildInputs = with pkgs; [ coreutils gnugrep zstd cpio jq ];
             inherit (bootArtifacts) initrd;
             # The file the initrd's /etc/modprobe.d/nixos.conf SYMLINK points
             # at must be an explicit input: the nix sandbox mounts only the
@@ -763,16 +770,55 @@
             runnerScript = toString (
               probe.config.systemd.services.fegies-ci-runner.serviceConfig.ExecStart
             );
-            # Ephemeral-disk speedups: no-journal ext4 mkfs + mount options.
-            disksInitScript = probe.config.boot.initrd.systemd.services.fegies-disks-init.script;
+            # Ephemeral-disk speedups: host-side no-journal ext4 mkfs (the
+            # launcher) + mount options; no initrd disks-init unit anymore.
+            hasDisksInit = boolStr (probe.config.boot.initrd.systemd.services ? fegies-disks-init);
+            initrdDid = lib.concatStringsSep " " (lib.attrNames probe.config.boot.initrd.systemd.services);
+            # attrset of fs -> bool (attrNamesToTrue type); list enabled ones.
+            initrdSupportedFs = lib.concatStringsSep " " (
+              lib.attrNames (lib.filterAttrs (_: v: v) probe.config.boot.initrd.supportedFilesystems)
+            );
+            initrdExt4Supported = boolStr (probe.config.boot.initrd.supportedFilesystems.ext4 or false);
+            # extraBin still carries the NixOS default (fsck) entries; assert
+            # only that blkid/mkfs are NOT added by our module.
+            initrdExtraBin = lib.concatStringsSep " " (lib.attrNames probe.config.boot.initrd.systemd.extraBin);
+            initrdShell = boolStr probe.config.boot.initrd.systemd.shell.enable;
+            poolDispatchConfig =
+              let
+                exec = toString testHost.config.systemd.services.fegies-ci-pool-dispatch.serviceConfig.ExecStart;
+                argv = lib.splitString " " exec;
+                idx = lib.lists.findFirstIndex (x: x == "--config") null argv;
+              in
+              if idx == null then "" else builtins.readFile (builtins.elemAt argv (idx + 1));
             upperMountOpts =
               (lib.findFirst
                 (m: m.where == "/nix-rt")
                 { options = ""; }
                 probe.config.boot.initrd.systemd.mounts
               ).options;
+            upperMountWants = lib.concatStringsSep " " (
+              (lib.findFirst
+                (m: m.where == "/nix-rt")
+                { }
+                probe.config.boot.initrd.systemd.mounts
+              ).wants or [ ]
+            );
             tmpFsOpts = lib.concatStringsSep "," probe.config.fileSystems."/tmp".options;
             wsFsOpts = lib.concatStringsSep "," probe.config.fileSystems."/workspace".options;
+            # Static networking (no DHCP): the guest config.
+            guestUseDHCP = boolStr probe.config.networking.useDHCP;
+            guestDhcpcdEnable =
+              if probe.config.systemd.services ? dhcpcd then boolStr probe.config.systemd.services.dhcpcd.enable else "<absent>";
+            guestResolvconfEnable = boolStr probe.config.networking.resolvconf.enable;
+            guestResolvConf = probe.config.environment.etc."resolv.conf".text or "";
+            netSetupExec =
+              toString probe.config.systemd.services.fegies-net-setup.serviceConfig.ExecStart;
+            runnerAfter = lib.concatStringsSep " " probe.config.systemd.services.fegies-ci-runner.after;
+            # Failing-unit trims.
+            firewallEnable = boolStr probe.config.networking.firewall.enable;
+            remountFsEnable =
+              if probe.config.systemd.services ? systemd-remount-fs then boolStr probe.config.systemd.services.systemd-remount-fs.enable else "<absent>";
+            suppressedUnits = lib.concatStringsSep " " probe.config.systemd.suppressedSystemUnits;
           } ''
             set -euo pipefail
 
@@ -827,14 +873,54 @@
             grep -qF -- '--handle "$HANDLE"' runner-script.txt \
               || { echo "FAIL: runner script does not pass --handle \"\$HANDLE\"" >&2; exit 1; }
 
-            # (e) ephemeral-disk speedups: no-journal/0%-reserved/nodiscard
-            # mkfs.ext4 in disks-init; noatime,errors=continue on the ext4
-            # upper and the /tmp + /workspace file systems.
-            printf '%s\n' "$disksInitScript" > disks-init.txt
-            for flag in '^has_journal' '-m 0' 'nodiscard' 'lazy_itable_init=1'; do
-              grep -qF -- "$flag" disks-init.txt \
-                || { echo "FAIL: disks-init mkfs.ext4 lacks '$flag'" >&2; exit 1; }
-            done
+            # (e) ephemeral-disk speedups, moved to the HOST: the initrd no
+            # longer formats disks — no fegies-disks-init unit, no initrd
+            # blkid/e2fsprogs (ext4 dropped from initrd.supportedFilesystems,
+            # no disk-tool extraBin; the initrd shell stays enabled because
+            # the pin's initrd-find-nixos-closure is a bash script) — and the
+            # launcher formats the
+            # three disks with no-journal/0%-reserved/nodiscard/lazy-itable
+            # mkfs.ext4 (asserted by cargo tests `mkfs_args_for_ephemeral_ext4`
+            # + `format_disk_runs_fake_mkfs_with_args`; the pool jobTemplate
+            # carries the absolute e2fsprogs mkfs.ext4 path here).
+            [ "$hasDisksInit" = "false" ] \
+              || { echo "FAIL: initrd fegies-disks-init unit must be gone (host-side mkfs)" >&2; exit 1; }
+            printf '%s\n' "$initrdDid" > initrd-services.txt
+            grep -q 'fegies-disks-init' initrd-services.txt \
+              && { echo "FAIL: initrd services still reference fegies-disks-init: $initrdDid" >&2; exit 1; }
+            case " $initrdExtraBin " in
+              *" blkid "*|*" mkfs.ext4 "*|*" fsck.ext4 "*)
+                echo "FAIL: initrd extraBin must not carry disk tools (got '$initrdExtraBin')" >&2; exit 1;;
+            esac
+            [ "$initrdExt4Supported" = "false" ] \
+              || { echo "FAIL: ext4 must be disabled in boot.initrd.supportedFilesystems (pulls e2fsprogs into the initrd)" >&2; exit 1; }
+            case " $initrdSupportedFs " in
+              *" squashfs "*) ;; *) echo "FAIL: squashfs missing from initrd supportedFilesystems ($initrdSupportedFs)" >&2; exit 1;;
+            esac
+            case " $initrdSupportedFs " in
+              *" overlay "*) ;; *) echo "FAIL: overlay missing from initrd supportedFilesystems ($initrdSupportedFs)" >&2; exit 1;;
+            esac
+            [ "$initrdShell" = "true" ] \
+              || { echo "FAIL: initrd shell must stay enabled (this pin's initrd-find-nixos-closure is a bash script)" >&2; exit 1; }
+            [ -z "$upperMountWants" ] \
+              || { echo "FAIL: upper initrd mount still waits on a unit ($upperMountWants)" >&2; exit 1; }
+
+            printf '%s\n' "$poolDispatchConfig" > pool-dispatch.json
+            mkfs_tpl="$(jq -r '.jobTemplate.mkfs // ""' pool-dispatch.json)"
+            case "$mkfs_tpl" in
+              */bin/mkfs.ext4) ;;
+              *) echo "FAIL: pool jobTemplate.mkfs must be an absolute e2fsprogs mkfs.ext4 path (got '$mkfs_tpl')" >&2; exit 1;;
+            esac
+            case "$mkfs_tpl" in
+              *-e2fsprogs-*/bin/mkfs.ext4) ;;
+              *) echo "FAIL: pool jobTemplate.mkfs does not resolve into an e2fsprogs store path (got '$mkfs_tpl')" >&2; exit 1;;
+            esac
+            qemu_tpl="$(jq -r '.jobTemplate.qemu // ""' pool-dispatch.json)"
+            case "$qemu_tpl" in
+              */bin/qemu-system-x86_64) ;;
+              *) echo "FAIL: pool jobTemplate.qemu must be an absolute qemu path (got '$qemu_tpl')" >&2; exit 1;;
+            esac
+
             [ "$upperMountOpts" = "noatime,errors=continue" ] \
               || { echo "FAIL: ext4 upper mount options must be noatime,errors=continue (got '$upperMountOpts')" >&2; exit 1; }
             case ",$tmpFsOpts," in *,noatime,*) ;; *) echo "FAIL: /tmp lacks noatime" >&2; exit 1;; esac
@@ -842,7 +928,41 @@
             case ",$wsFsOpts," in *,noatime,*) ;; *) echo "FAIL: /workspace lacks noatime" >&2; exit 1;; esac
             case ",$wsFsOpts," in *,errors=continue,*) ;; *) echo "FAIL: /workspace lacks errors=continue" >&2; exit 1;; esac
 
-            echo "fegies-ci nested-kvm guest passthrough: OK (initrd nixos.conf carries the option lines; marker in ExecStartPre exactly once; handle-aware one-job)"
+            # (f) static guest networking (no DHCP): dhcpcd gone, static
+            # address/route assigned by fegies-net-setup before the runner,
+            # /etc/resolv.conf points at slirp DNS, runner waits on setup.
+            [ "$guestUseDHCP" = "false" ] \
+              || { echo "FAIL: networking.useDHCP must be false (static slirp networking)" >&2; exit 1; }
+            [ "$guestDhcpcdEnable" = "false" ] || [ "$guestDhcpcdEnable" = "<absent>" ] \
+              || { echo "FAIL: dhcpcd service must be absent/disabled (got enable=$guestDhcpcdEnable)" >&2; exit 1; }
+            [ -n "$netSetupExec" ] || { echo "FAIL: fegies-net-setup ExecStart missing" >&2; exit 1; }
+            grep -qF 'ip -4 addr replace 10.0.2.15/24 dev' "$netSetupExec" \
+              || { echo "FAIL: net setup does not assign static 10.0.2.15/24 ($netSetupExec)" >&2; exit 1; }
+            grep -qF 'ip -4 route replace default via 10.0.2.2 dev' "$netSetupExec" \
+              || { echo "FAIL: net setup does not set default route via 10.0.2.2 ($netSetupExec)" >&2; exit 1; }
+            [ "$guestResolvconfEnable" = "false" ] \
+              || { echo "FAIL: networking.resolvconf must be disabled with static /etc/resolv.conf" >&2; exit 1; }
+            printf '%s\n' "$guestResolvConf" > resolv.txt
+            grep -qF 'nameserver 10.0.2.3' resolv.txt \
+              || { echo "FAIL: /etc/resolv.conf must point at slirp DNS 10.0.2.3 (got: $(cat resolv.txt))" >&2; exit 1; }
+            case "$runnerAfter" in
+              *fegies-net-setup.service*) ;;
+              *) echo "FAIL: runner unit must be ordered after fegies-net-setup.service (after=$runnerAfter)" >&2; exit 1;;
+            esac
+
+            # (g) stage-2 trims: failing units disabled (firewall needs
+            # iptables absent in the closure; systemd-remount-fs cannot
+            # reconfigure the overlay rootfs).
+            [ "$firewallEnable" = "false" ] \
+              || { echo "FAIL: networking.firewall.enable must be false (iptables absent; unit failed twice)" >&2; exit 1; }
+            [ "$remountFsEnable" = "false" ] \
+              || { echo "FAIL: systemd-remount-fs must be disabled (overlay rootfs cannot be remounted)" >&2; exit 1; }
+            case " $suppressedUnits " in
+              *" systemd-remount-fs.service "*) ;;
+              *) echo "FAIL: systemd.suppressedSystemUnits must suppress systemd-remount-fs.service (got '$suppressedUnits')" >&2; exit 1;;
+            esac
+
+            echo "fegies-ci nested-kvm guest passthrough: OK (initrd nixos.conf carries the option lines; marker in ExecStartPre exactly once; handle-aware one-job; host-side mkfs; static net; failing-unit trims)"
             touch $out
           '';
 

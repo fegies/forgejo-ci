@@ -108,7 +108,10 @@ host (bare metal NixOS, /dev/kvm)
 │           3. write seed.json (0600, incl. the job handle) + create three
 │              raw SPARSE disks via set_len (no qcow2, no qemu-img):
 │              upper.raw 40 G (overlay upper), tmp.raw 16 G (/tmp),
-│              repo.raw 8 G (workspace) — all in the job dir
+│              repo.raw 8 G (workspace) — all in the job dir — and format
+│              each on the HOST with mkfs.ext4 (job.mkfs; pool jobTemplate:
+│              absolute e2fsprogs path; -q -L fegies-{upper,tmp,repo} -F
+│              -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard)
 │           4. exec QEMU by DIRECT KERNEL LOADING (image = linkFarm:
 │              system.squashfs / kernel / initrd / kernel-params):
 │              -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
@@ -117,8 +120,9 @@ host (bare metal NixOS, /dev/kvm)
 │              seed via -fw_cfg name=opt/org.fegies/ci-seed,
 │              file=<jobdir>/seed.json (JSON: forgejo_url, uuid, token,
 │              cache_url, cache_secret, handle[, nix_cache_*])
-│              -enable-kvm -cpu host -nic user,model=virtio-net-pci -nographic
-│              (+ ga.sock / monitor.sock in the job dir)
+│              -enable-kvm -cpu host
+│              -nic user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15
+│              -nographic (+ ga.sock / monitor.sock in the job dir)
 │   5. VM takes exactly one job (forgejo-runner one-job --handle <h> --wait),
 │      powers off gracefully via qemu-guest-agent; Forgejo deletes the
 │      ephemeral runner; dispatcher sweep removes the job dir
@@ -144,13 +148,33 @@ Inside the VM (see `modules/vm-image.nix`):
 - **boot chain**: QEMU loads kernel + initrd directly (`-kernel/-initrd/
   -append`); the initrd carries the whole appliance module set (kvm /
   kvm-amd / kvm-intel, overlay + squashfs + ext4, virtio pci/blk/net/console,
-  af_packet, button, evdev, qemu_fw_cfg — tuned to what is actually `=m` in
-  the pin), formats the three fresh ext4 disks (`fegies-disks-init`), mounts
-  the squashfs at `/nix-ro` (read-only) and the upper disk at `/nix-rt`, and
-  hands over via `init=<toplevel>/prepare-root`. `/` is a **single overlayfs
-  over the whole `/nix` tree** (store + its sqlite DB together, keeping
-  Nix's hardlink/store-id assumptions intact; GC whiteouts land on the
-  upper; `/var/log/journal` is created on the upper at activation).
+  button, evdev, qemu_fw_cfg — tuned to what is actually `=m` in the pin),
+  mounts the squashfs at `/nix-ro` (read-only) and the upper disk at
+  `/nix-rt`, and hands over via `init=<toplevel>/prepare-root`. `/` is a
+  **single overlayfs over the whole `/nix` tree** (store + its sqlite DB
+  together, keeping Nix's hardlink/store-id assumptions intact; GC whiteouts
+  land on the upper; `/var/log/journal` is created on the upper at
+  activation). The three fresh ext4 disks are formatted **on the host by
+  the launcher before QEMU starts** (no `fegies-disks-init` initrd unit, no
+  initrd e2fsprogs/blkid (the initrd shell stays enabled for the pin's
+  initrd-find-nixos-closure bash script); the initrd only mounts them with the ext4
+  kernel module already in `boot.initrd.kernelModules`; ext4 is not in
+  `boot.initrd.supportedFilesystems` anymore — squashfs/overlay remain).
+  The squashfs lower, ext4 upper and overlay root must stay an initrd chain
+  (the overlay is the real root, mounted pre-pivot). Stage 2 mounts
+  `/tmp` and `/workspace` (`noCheck`, `noatime,errors=continue`); the known
+  failing units from the boot timing report are disabled:
+  `systemd-remount-fs` (cannot reconfigure the overlay rootfs; suppressed via
+  `systemd.suppressedSystemUnits` + `.enable = false`) and
+  `networking.firewall` (iptables absent from the closure).
+- **static guest networking (no DHCP)**: the guest sits on slirp with the
+  explicit nic (`net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15`);
+  `networking.useDHCP = false` (no dhcpcd, no `af_packet` module in the
+  initrd) and `fegies-net-setup.service` assigns 10.0.2.15/24 + default
+  route via 10.0.2.2 on the first non-lo interface before the runner (which
+  keeps a default-route check as its second `ExecStartPre`);
+  `/etc/resolv.conf` is written statically with slirp's DNS `10.0.2.3`
+  (`networking.resolvconf.enable = false`).
 - **the guest store is deliberately kernel-free**: `boot.kernelModules = []`
   (the vendored `systemd-modules-load` no-ops), `boot.nixStoreMountOpts = []`
   (the pin default would bind-remount the store read-only in stage 2 — fatal
@@ -227,13 +251,23 @@ restore/save for any repo until rotated).
 - **Nested KVM** for NixOS integration tests inside the job VM (~10–30%; needs
   host `kvm_intel nested=1` and `-cpu host` on the job VM). *Still to be
   verified live — §7 gate.*
-- **Boot latency** ~7 s (runner polls ~12.6 s after power-on, serial-verified
-  by the e2e harness) — negligible vs. multi-minute jobs.
+- **Boot latency** (serial-verified by the e2e harness): before the
+  boot-speed changes the runner's first poll happened **~11.9 s** after
+  kernel start (`[11.923]`, approx. 5 s of that was the slirp DHCP lease,
+  ~2 s initrd/switch-root, ~1 s initrd mkfs of the three disks, rest kernel
+  + stage-2). After them (host-side mkfs, static IP / no DHCP, disabled
+  failing units) the first poll is at kernel `[6.646]` — e2e `marker (a)`
+  boot complete after 6 s (was 7 s), poll window 3 s (was 8 s), wall 77 s
+  (was ~75–83 s). The initrd also lost e2fsprogs/blkid (`ext4` dropped from
+  `boot.initrd.supportedFilesystems`; the ext4 kernel module in
+  `boot.initrd.kernelModules` still mounts the upper): 27.8 → 27.0 MiB.
+  Negligible vs. multi-minute jobs.
 - **On-demand: polling latency**: Forgejo v15's jobs API is polling-only (no
   block-until-job, no webhooks before 17+), so a queued job waits up to
   `pollInterval` (default 10 s) before the dispatcher starts its unit — plus
-  the cold VM boot (~7 s) and the runner's own poll (~12.6 s after power-on;
-  e2e-verified). Idle cost is ~0 (no warm VMs; only the 64 M dispatcher).
+  the cold VM boot (runner's first poll `[6.646]` after kernel start,
+  e2e-verified after the boot-speed changes; was `[11.923]` before). Idle
+  cost is ~0 (no warm VMs; only the 64 M dispatcher).
 - **Blocked-waiting ambiguity**: concurrency/`needs:`-held jobs also report
   `status == "waiting"` (no `ready` on v15), so a handle whose unit has not
   claimed a job after `claimTimeout` (default 60 s) is treated as blocked and
@@ -261,10 +295,13 @@ restore/save for any repo until rotated).
   qcow2/`qemu-img` and no `discard=unmap`; the three per-job drives ride
   `cache=unsafe` (guest fsyncs don't hit host durability — throwaway disks,
   no crash-safety requirement; a host crash loses the job and its dir is
-  removed). Guest initrd mkfs ensures a fresh no-journal, 0%-reserved,
-  nodiscard, lazy-itable ext4 each launch (mounted `noatime,errors=continue`).
-  Logical caps 40 G + 16 G + 8 G per running job, physical growth = what jobs
-  write.
+  removed). The launcher formats each disk on the HOST before QEMU starts
+  (`mkfs.ext4 -q -L fegies-{upper,tmp,repo} -F -m 0 -O ^has_journal -E
+  lazy_itable_init=1,nodiscard`; job.json `mkfs`, pool jobTemplate carries
+  the absolute e2fsprogs path) — a fresh no-journal, 0%-reserved, nodiscard,
+  lazy-itable ext4 each launch (mounted `noatime,errors=continue`; `/tmp` +
+  `/workspace` `noCheck = true`). Logical caps 40 G + 16 G + 8 G per running
+  job, physical growth = what jobs write.
 - **Mirror size cap**: the pull-through cache is bounded by
   `fegies.ci.nixMirror.maxCacheSize` (default `100G`); nginx evicts
   LRU-style once the cap is reached, and NARs bigger than nginx's temp-file
@@ -272,9 +309,11 @@ restore/save for any repo until rotated).
 - **Attic retention off by default**: atticd never discards by age until
   `fegies.ci.atticCache.retentionPeriod` is set (deliberately unset until
   proven against real CI keep-sets) — attic disk grows with what jobs push.
-- **Boot / shutdown**: cold VM boot is ~7 s (runner polls ~12.6 s after
-  power-on); graceful powerdown via guest agent (monitor `system_powerdown`),
-  SIGTERM stops qemu within 10 s.
+- **Boot / shutdown**: cold VM boot to first poll `[6.646]` after kernel
+  start (e2e-verified; was `[11.923]` before the boot-speed changes —
+  launcher-side mkfs + static IP/no DHCP + disabled failing units); graceful
+  powerdown via guest agent (monitor `system_powerdown`), SIGTERM stops qemu
+  within 10 s.
 - **Fail-loop retry**: template units carry no `Restart=` and
   `StartLimitIntervalSec = 0`; the dispatcher owns relaunch (in-memory
   `maxLaunchesPerHandle`, default 3) — no reset-failed timer needed.
@@ -308,11 +347,13 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
 2026-12-12/13 facts retained below):
 
 - **Rust crate `lib/fegies-ci-dispatch`** (`fegies-ci-run` launcher +
-  `fegies-ci-dispatch` dispatcher): **39 dispatcher + 15 launcher unit/
+  `fegies-ci-dispatch` dispatcher): **39 dispatcher + 20 launcher unit/
   integration tests** green (`cargo test` / flake package build) — label
   matching, dedupe by handle, admission caps (per-repo / global / memory),
   stale claim timeout, signal debounce, repo-map miss, orphan/disk sweep,
-  job.json parsing, registration, seed, raw disks, qemu argv.
+  job.json parsing (incl. `mkfs` default/`null`), registration, seed, raw
+  disks, host-side mkfs (fake executable args/order + real mkfs.ext4 when
+  available), qemu argv (explicit static slirp nic).
 - `nix flake check` **green** with **10 checks** (names unchanged):
   - `host-config-wiring` — the all-on host module evaluates to its full
     systemd wiring;
@@ -348,8 +389,11 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
     `-kernel/-initrd/-append`, a read-only raw lower drive (no `cache=unsafe`),
     raw `cache=unsafe` per-job drives in the job dir
     (`upper.raw`/`tmp.raw`/`repo.raw`, no `discard=unmap`, no
-    qcow2/`qemu-img`), no-journal ext4 mkfs / `errors=continue` mounts (asserted
-    in `ci-vm-nested-kvm-guest`), `-fw_cfg …file=<jobdir>/seed.json`, ga/monitor sockets
+    qcow2/`qemu-img`), the explicit static slirp `-nic
+    user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15`,
+    no-journal ext4 mkfs / `errors=continue` mounts / static networking /
+    failing-unit trims (asserted in `ci-vm-nested-kvm-guest`),
+    `-fw_cfg …file=<jobdir>/seed.json`, ga/monitor sockets
     in the job dir (`ga.sock`, `monitor.sock`); system.squashfs is a zstd
     squashfs;
   - `ci-vm-stage2-kernel-free` — walks the squashfs builder's manifest
@@ -382,8 +426,8 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
   runtime behavior. Register/prune/ledger contract tests moved to the crate
   tests; host `register`/`boot`/`prune` scripts and `modules/prune.nix` are
   deleted.
-- **e2e harness green** (`nix run .#e2e`, **E2E PASS, ~83 s wall**, boot
-  ~7 s): builds image + `fegies-ci-dispatch` package, drives a **dispatch
+- **e2e harness green** (`nix run .#e2e`, **E2E PASS, ~77 s wall**, boot
+  6 s): builds image + `fegies-ci-dispatch` package, drives a **dispatch
   leg** against the mock (waiting job row with handle/repo_id/runs_on
   returned by the org jobs list label filter + repo map resolves it),
   materialises the per-run job dir/job.json, invokes `fegies-ci-run
@@ -394,8 +438,13 @@ forgejo-runner v13.3.0, target live Forgejo v15.0.14; earlier
   carries the `fegies-ci: seed handle=<h>` marker, guest-agent socket under
   the job dir, graceful monitor `system_powerdown`, and SIGTERM kill path
   (second job dir). Serial evidence: squashfs lower `/nix-ro` + ext4 upper
-  `/nix-rt`, overlay root assembly, runner polls ~12.6 s after power-on,
-  loopback cache-server bind, offline journal decode proves clean shutdown.
+  `/nix-rt`, overlay root assembly, loopback cache-server bind, offline
+  journal decode proves clean shutdown. The e2e also asserts the host-side
+  mkfs (ext4 superblock magic 0xEF53 on all three disks) and the absence of
+  DHCP/dhcpcd activity in the guest journal. Boot/timing: the runner's first
+  poll is at kernel `[6.646]` (was `[11.923]` before the boot-speed
+  changes); e2e timings `boot=6s poll_open=3s powerdown=1s wall=77s`
+  (was `boot=7s poll_open=8s powerdown=2s wall=75s`).
 - attic's `restrict_host` compares the **raw `Host` header byte-for-byte**
   against `allowed-hosts` (verified against attic's source at the pin's
   vendored commit) — entries must spell host AND port exactly like the client

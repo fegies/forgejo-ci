@@ -15,7 +15,8 @@
 #                 ├─ read /var/lib/fegies-ci-pool/jobs/<instance>/job.json
 #                 ├─ register ephemeral org runner (POST, handle → seed)
 #                 ├─ mint repo-scoped attic token (if attic enabled)
-#                 ├─ create sparse raw disks (upper/tmp/repo), write seed.json
+#                 ├─ create sparse raw disks (upper/tmp/repo) + mkfs.ext4 them
+#                 │  on the host (no-journal ephemeral ext4), write seed.json
 #                 └─ exec qemu-system-x86_64 (direct kernel, raw drives)
 #
 # There are NO per-repo × slot want-links: the template is never started at
@@ -125,6 +126,9 @@ let
           tmpDiskSize = cfg.tmpDiskSize;
           repoDiskSize = cfg.repoDiskSize;
           qemu = lib.getExe' cfg.qemuPackage "qemu-system-x86_64";
+          # Host-side ext4 formatter for the three fresh per-job disks (run by
+          # fegies-ci-run before QEMU starts — the guest initrd only mounts).
+          mkfs = lib.getExe' pkgs.e2fsprogs "mkfs.ext4";
         }
         // optionalAttrs atticEnabled {
           attic = {

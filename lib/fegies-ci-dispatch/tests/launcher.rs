@@ -33,6 +33,7 @@ const FIXTURE_JOB: &str = r#"{
   "tmpDiskSize": "16G",
   "repoDiskSize": "8G",
   "qemu": "qemu-system-x86_64",
+  "mkfs": "/nix/store/eee-e2fsprogs/bin/mkfs.ext4",
   "attic": {
     "serverUrl": "http://10.0.2.2:4130",
     "cache": "projectMercury",
@@ -54,6 +55,7 @@ fn job_json_parses_and_defaults() {
     assert_eq!(cfg.cpus, 4);
     assert_eq!(cfg.memory, 2048);
     assert_eq!(cfg.qemu, "qemu-system-x86_64");
+    assert_eq!(cfg.mkfs.as_deref(), Some("/nix/store/eee-e2fsprogs/bin/mkfs.ext4"));
     assert_eq!(cfg.attic.as_ref().unwrap().validity, "9h");
 
     // Minimal job.json: defaults apply.
@@ -73,7 +75,15 @@ fn job_json_parses_and_defaults() {
     assert_eq!(m.tmp_disk_size, "16G");
     assert_eq!(m.repo_disk_size, "8G");
     assert_eq!(m.qemu, "qemu-system-x86_64");
+    assert_eq!(m.mkfs.as_deref(), Some("mkfs.ext4"));
     assert!(m.attic.is_none());
+    // Explicit null disables host-side formatting.
+    let nomkfs = r#"{
+      "repo": "r", "handle": "h1", "forgejoUrl": "https://x", "mkfs": null,
+      "image": {"squashfs": "/s", "kernel": "/k", "initrd": "/i", "kernelParams": "/p"}
+    }"#;
+    let n: JobConfig = serde_json::from_str(nomkfs).unwrap();
+    assert!(n.mkfs.is_none());
     assert_eq!(m.runner_name(), "fegies-ci-r-h1");
     assert_eq!(m.image.kernel_params, PathBuf::from("/p"));
 }
@@ -169,7 +179,7 @@ fn argv_matches_boot_script_fixture() {
         "-device", "virtio-blk-pci,drive=disk-tmp,serial=fegies-tmp",
         "-drive", &format!("file={jd}/repo.raw,if=none,format=raw,cache=unsafe,id=disk-repo"),
         "-device", "virtio-blk-pci,drive=disk-repo,serial=fegies-repo",
-        "-nic", "user,model=virtio-net-pci",
+        "-nic", "user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15",
         "-fw_cfg", &format!("name=opt/org.fegies/ci-seed,file={jd}/seed.json"),
         "-nographic",
         "-device", "virtio-serial-pci",
@@ -363,6 +373,103 @@ fn create_raw_disk_sparse_and_replaces() {
     use std::os::unix::fs::MetadataExt;
     let blocks = meta.blocks();
     assert!(blocks * 512 < 1024 * 1024, "file should be sparse (blocks={blocks})");
+}
+
+#[test]
+fn mkfs_args_for_ephemeral_ext4() {
+    let args = mkfs_ext4_args(std::path::Path::new("/tmp/x/upper.raw"), "fegies-upper");
+    let want: Vec<String> = [
+        "-q", "-L", "fegies-upper", "-F", "-m", "0", "-O", "^has_journal",
+        "-E", "lazy_itable_init=1,nodiscard", "/tmp/x/upper.raw",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(args, want);
+}
+
+/// A fake `mkfs.ext4` executable: records its argv (one line, space-joined
+/// with a tab between `cwd marker and each arg) into `log` and exits 0.
+fn fake_mkfs(dir: &std::path::Path, log: &std::path::Path, fail: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("fake-mkfs.ext4");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s\\t' \"$@\" >> \"{}\"\nprintf '\\n' >> \"{}\"\nexit {}\n",
+        log.display(),
+        log.display(),
+        if fail { 1 } else { 0 }
+    );
+    std::fs::write(&p, body).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn format_disk_runs_fake_mkfs_with_args() {
+    let dir = tmpdir("format-disk");
+    let log = dir.join("mkfs.log");
+    let fake = fake_mkfs(&dir, &log, false);
+    let dev = dir.join("upper.raw");
+    create_raw_disk(&dev, 1024 * 1024).unwrap();
+    format_disk(fake.to_str().unwrap(), &dev, "fegies-upper").unwrap();
+    let text = std::fs::read_to_string(&log).unwrap();
+    let rec: Vec<&str> = text.trim_end_matches(['\n', '\t']).split('\t').collect();
+    assert_eq!(
+        rec,
+        vec![
+            "-q", "-L", "fegies-upper", "-F", "-m", "0", "-O", "^has_journal",
+            "-E", "lazy_itable_init=1,nodiscard", dev.to_str().unwrap(),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_disk_reports_failure_and_missing_binary() {
+    let dir = tmpdir("format-disk-fail");
+    let log = dir.join("mkfs.log");
+    let fake = fake_mkfs(&dir, &log, true);
+    let dev = dir.join("tmp.raw");
+    create_raw_disk(&dev, 1024 * 1024).unwrap();
+    let err = format_disk(fake.to_str().unwrap(), &dev, "fegies-tmp").unwrap_err();
+    assert!(err.to_string().contains("failed"), "{err}");
+    // Missing formatter ⇒ error mentioning the binary.
+    let err = format_disk(&dir.join("nope-mkfs").display().to_string(), &dev, "fegies-tmp").unwrap_err();
+    assert!(err.to_string().contains("nope-mkfs"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_disk_real_mkfs_if_available() {
+    // Skip when mkfs.ext4 is not installed on the test host (the nix build
+    // sandbox / cargo test environment may lack e2fsprogs on PATH).
+    let Ok(mkfs) = which_mkfs() else {
+        eprintln!("skipping: mkfs.ext4 not found on PATH");
+        return;
+    };
+    let dir = tmpdir("format-disk-real");
+    let dev = dir.join("upper.raw");
+    create_raw_disk(&dev, 8 * 1024 * 1024).unwrap();
+    format_disk(&mkfs, &dev, "fegies-upper").unwrap();
+    // The formatted file must now carry the ext4 superblock magic 0xEF53 at
+    // offset 0x438 (1024 + 56) — independent of blkid availability.
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(&dev).unwrap();
+    f.seek(SeekFrom::Start(0x438)).unwrap();
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).unwrap();
+    assert_eq!(u16::from_le_bytes(magic), 0xEF53, "ext4 superblock magic missing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn which_mkfs() -> Result<String, ()> {
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        let p = std::path::Path::new(dir).join("mkfs.ext4");
+        if p.is_file() {
+            return Ok(p.display().to_string());
+        }
+    }
+    Err(())
 }
 
 #[test]

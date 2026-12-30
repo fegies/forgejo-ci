@@ -12,7 +12,8 @@
 #     -> fegies-ci-run <repo>.<handle>  (Rust launcher, packages.fegies-ci-dispatch;
 #        replaces the deleted lib/fegies-ci-register.sh + fegies-ci-boot.sh)
 #        registers the ephemeral org runner fegies-ci-<repo>-<handle>, writes
-#        seed.json (incl. handle, 0600), creates raw sparse disks, execs qemu
+#        seed.json (incl. handle, 0600), creates + mkfs.ext4-formats the raw
+#        sparse disks on the host, execs qemu
 #           -> NixOS ci-vm boots from the seed -> forgejo-runner one-job
 #              --handle <h> --wait polls /api/actions/ on the mock
 #              -> ACPI powerdown via <jobdir>/monitor.sock   (graceful path)
@@ -275,6 +276,7 @@ run_direct() {
   need_host_tool jq
   need_host_tool socat
   need_host_tool timeout
+  need_host_tool mkfs.ext4
   if [ -n "${FEGIES_E2E_QEMU:-}" ]; then
     [ -x "$FEGIES_E2E_QEMU" ] || die "FEGIES_E2E_QEMU='$FEGIES_E2E_QEMU' is not an executable"
     export QEMU_BIN="$FEGIES_E2E_QEMU"

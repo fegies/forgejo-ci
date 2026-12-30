@@ -5,8 +5,8 @@
 //! Reads $FEGIES_STATEDIR/jobs/<instance>/job.json (default statedir
 //! /var/lib/fegies-ci-pool), registers an ephemeral org runner, mints an
 //! attic token (if configured), writes seed.json (0600), creates sparse raw
-//! disks, and execs QEMU (replacing this process, so QEMU is PID 1 of the
-//! systemd unit).
+//! disks (each formatted no-journal ext4 by job.mkfs on the host), and execs
+//! QEMU (replacing this process, so QEMU is PID 1 of the systemd unit).
 //!
 //! `--print-argv <instance>` parses job.json and prints the QEMU argv (one
 //! arg per line) without registering, touching disks, or networking.
@@ -148,12 +148,26 @@ async fn run() -> Result<()> {
         None
     };
 
-    // 3. Seed + raw sparse disks.
+    // 3. Seed + raw sparse disks, formatted as throwaway no-journal ext4
+    //    HERE (host side, before QEMU starts) when job.mkfs is set — the
+    //    guest initrd only mounts them. Formatting on the host is faster than
+    //    in the guest (the old fegies-disks-init initrd step cost ~1 s of the
+    //    boot, including e2fsprogs binary loading into the initrd).
     let seed = build_seed(&cfg, &reg.uuid, &reg.token, &cache_secret, attic_seed);
     write_seed(&dir, &seed)?;
-    create_raw_disk(&dir.join("upper.raw"), upper_size)?;
-    create_raw_disk(&dir.join("tmp.raw"), tmp_size)?;
-    create_raw_disk(&dir.join("repo.raw"), repo_size)?;
+    // Filesystem labels must match modules/vm-image.nix (log + debugging aid).
+    let disks: [(&str, &str, u64); 3] = [
+        ("upper.raw", "fegies-upper", upper_size),
+        ("tmp.raw", "fegies-tmp", tmp_size),
+        ("repo.raw", "fegies-repo", repo_size),
+    ];
+    for (file, label, size) in disks {
+        let path = dir.join(file);
+        create_raw_disk(&path, size)?;
+        if let Some(mkfs) = &cfg.mkfs {
+            format_disk(mkfs, &path, label)?;
+        }
+    }
 
     // 4. Build argv and exec QEMU (replaces this process → QEMU is PID 1).
     let argv = qemu_argv(&cfg, &opts.instance, &dir)?;

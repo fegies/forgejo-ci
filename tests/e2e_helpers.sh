@@ -31,7 +31,7 @@
 #      <statedir>/jobs/<repo>.<handle>/job.json (fixture: repo, handle,
 #      runnerName fegies-ci-<repo>-<handle>, host forgejoUrl + guest-view
 #      forgejoGuestUrl, org, credential *names*, cacheUrl, image paths, raw
-#      disk sizes, qemu path, attic null) and invoke `fegies-ci-run <instance>`
+#      disk sizes, qemu path, mkfs.ext4 path, attic null) and invoke `fegies-ci-run <instance>`
 #      with FEGIES_STATEDIR + CREDENTIALS_DIRECTORY set (the launcher
 #      registers the ephemeral ORG-scoped runner, writes seed.json with the
 #      handle, creates upper/tmp/repo.raw and execs qemu)
@@ -309,36 +309,49 @@ def one_attempt():
     if not got:
         raise RuntimeError("guest-sync not answered (agent not up yet?)")
 
-    send({"execute": "guest-exec", "arguments": {
-        "path": "/run/current-system/sw/bin/journalctl",
-        "arg": ["--no-pager", "-n", "400", "--unit", "fegies-ci-runner.service"],
-        "capture-output": True}})
-    pid = None
-    while time.monotonic() < deadline:
-        ret = read_reply()
-        if isinstance(ret, dict):
-            if "pid" in ret:
-                pid = ret["pid"]
-                break
-            if "error" in ret:
-                raise RuntimeError("guest-exec error: %s" % ret["error"])
-    if pid is None:
-        raise RuntimeError("no guest-exec pid before budget")
+    def run_journalctl(args):
+        # Returns the captured stdout text once the guest-exec has exited.
+        send({"execute": "guest-exec", "arguments": {
+            "path": "/run/current-system/sw/bin/journalctl",
+            "arg": args,
+            "capture-output": True}})
+        pid = None
+        while time.monotonic() < deadline:
+            ret = read_reply()
+            if isinstance(ret, dict):
+                if "pid" in ret:
+                    pid = ret["pid"]
+                    break
+                if "error" in ret:
+                    raise RuntimeError("guest-exec error: %s" % ret["error"])
+        if pid is None:
+            raise RuntimeError("no guest-exec pid before budget")
+        while time.monotonic() < deadline:
+            send({"execute": "guest-exec-status", "arguments": {"pid": pid}})
+            ret = read_reply()
+            if not isinstance(ret, dict):
+                raise RuntimeError("bad guest-exec-status reply")
+            if ret.get("exited"):
+                out = base64.b64decode(ret.get("out-data") or b"").decode("utf-8", "replace")
+                err = base64.b64decode(ret.get("err-data") or b"").decode("utf-8", "replace")
+                return out, err
+        raise RuntimeError("guest-exec-status polling exceeded budget")
 
-    while time.monotonic() < deadline:
-        send({"execute": "guest-exec-status", "arguments": {"pid": pid}})
-        ret = read_reply()
-        if not isinstance(ret, dict):
-            raise RuntimeError("bad guest-exec-status reply")
-        if ret.get("exited"):
-            out = base64.b64decode(ret.get("out-data") or b"").decode("utf-8", "replace")
-            err = base64.b64decode(ret.get("err-data") or b"").decode("utf-8", "replace")
-            with open(out_path, "a", encoding="utf-8") as fh:
-                fh.write(out)
-                fh.write("\n=== stderr ===\n")
-                fh.write(err)
-            return
-    raise RuntimeError("guest-exec-status polling exceeded budget")
+    # 1. The runner unit's own journal (asserted markers live here).
+    out, err = run_journalctl(["--no-pager", "-n", "400", "--unit", "fegies-ci-runner.service"])
+    with open(out_path, "a", encoding="utf-8") as fh:
+        fh.write(out)
+        fh.write("\n=== stderr ===\n")
+        fh.write(err)
+    # 2. The full guest service journal tail: used for the negative
+    #    assertions (no dhcpcd/DHCP, no failing remount-fs/firewall units).
+    #    Written to a sibling file so the runner-journal contract stays the
+    #    runner unit's lines.
+    svc, svc_err = run_journalctl(["--no-pager", "-n", "800", "--no-hostname"])
+    with open(out_path + ".system", "w", encoding="utf-8") as fh:
+        fh.write(svc)
+        fh.write("\n=== stderr ===\n")
+        fh.write(svc_err)
 
 attempt = 0
 while time.monotonic() < deadline:
@@ -388,9 +401,14 @@ e2e_jobdir() {  # e2e_jobdir <instance>
 # slirp view, image store-path artifacts, raw sparse disk sizes, qemu path,
 # attic null ⇒ no token minting/unreachable host atticd in the harness).
 write_job_json() {  # write_job_json <instance>
-  local instance="$1" jobdir qemu_path
+  local instance="$1" jobdir qemu_path mkfs_path
   jobdir="$(e2e_jobdir "$instance")"
   qemu_path="$(command -v "$QEMU_BIN")" || e2e_fail "cannot resolve qemu binary '$QEMU_BIN'"
+  # Host-side ext4 formatter for the per-job disks (the launcher runs it
+  # before exec'ing qemu; the guest initrd no longer formats). Must be on
+  # PATH / in the store (direct mode: `nix develop`/`nix run .#e2e`;
+  # sandbox: nativeBuildInputs pkgs.e2fsprogs).
+  mkfs_path="$(command -v mkfs.ext4)" || e2e_fail "cannot resolve mkfs.ext4 (install e2fsprogs / use nix run .#e2e)"
   local repo="${instance%%.*}" handle="${instance#*.}"
   mkdir -p "$jobdir"
   jq -n \
@@ -412,6 +430,7 @@ write_job_json() {  # write_job_json <instance>
     --arg tmpSize "1G" \
     --arg repoSize "1G" \
     --arg qemu "$qemu_path" \
+    --arg mkfs "$mkfs_path" \
     '{
        repo: $repo,
        handle: $handle,
@@ -429,6 +448,7 @@ write_job_json() {  # write_job_json <instance>
        tmpDiskSize: $tmpSize,
        repoDiskSize: $repoSize,
        qemu: $qemu,
+       mkfs: $mkfs,
        attic: null
      }' > "$jobdir/job.json" \
     || e2e_fail "could not write job.json for $instance"
@@ -591,6 +611,7 @@ e2e_main() {
   need_tool timeout
   need_tool tail
   need_tool "$QEMU_BIN"
+  need_tool mkfs.ext4 "host-side ext4 formatting of the per-job disks (e2fsprogs; nix run .#e2e / nix develop provide it)"
   [ -f "$MOCK_PY" ] || e2e_fail "tests/mock_forgejo.py not found at $MOCK_PY (FEGIES_TESTS_DIR wrong?)"
   if [ ! -c /dev/kvm ]; then
     e2e_fail "/dev/kvm is missing: booting the runner VM requires hardware KVM"
@@ -747,6 +768,14 @@ EOF
   done
   [ "$(stat -c %s "$jobdir/upper.raw" 2>/dev/null)" = 2147483648 ] \
     || e2e_fail "upper.raw size is $(stat -c %s "$jobdir/upper.raw" 2>/dev/null), expected 2G (2147483648)"
+  # The launcher formats the three raw disks on the HOST (no-journal ext4,
+  # mkfs.ext4 before exec'ing qemu): every disk must carry the ext4
+  # superblock magic 0xEF53 (offset 0x438, little-endian EF 53).
+  for disk in upper.raw tmp.raw repo.raw; do
+    magic="$(od -An -tx1 -j 1080 -N 2 "$jobdir/$disk" 2>/dev/null | tr -d ' \n')"
+    [ "$magic" = "53ef" ] \
+      || e2e_fail "host-formatted $disk lacks the ext4 superblock magic 0xEF53 (got '$magic') — launcher mkfs did not run"
+  done
   cp "$seed" "$jobdir/job.json" "$jobdir/runner.id" "$FEGIES_E2E_ARTIFACTS/" 2>/dev/null
   # Org-scoped ephemeral runner registered under fegies-ci-<repo>-<handle>.
   mock_get "/_inspect/runners" |
@@ -758,7 +787,7 @@ EOF
       'any(.[]; .method == "POST" and .path == $p and .auth == "token fegies-test-token")' >/dev/null 2>&1 \
     || e2e_fail "mock request log lacks the org-scoped runner registration POST (token auth, trim of trailing newline)"
   say "  seed ok (uuid/token non-empty, handle=$handle, cache_secret 64 h, chmod 600, guest-view forgejo_url)"
-  say "  runner.id ok, raw sparse disks ok (upper=2G/tmp=1G/repo=1G), mock registry ok (ephemeral fegies-ci-${instance%%.*}-$handle)"
+  say "  runner.id ok, raw sparse disks ok (upper=2G/tmp=1G/repo=1G, host-formatted no-journal ext4), mock registry ok (ephemeral fegies-ci-${instance%%.*}-$handle)"
 
   # --- 4. boot (job dir 1) ------------------------------------------------------------
   say "phase 4/8: VM boot (serial log: artifacts/serial-1.log)"
@@ -855,6 +884,20 @@ switching to offline nix-upper decode after shutdown"
       say "  runner journal shows poller activity"
     fi
   }
+  # Static guest networking (no DHCP): the guest service journal carries NO
+  # dhcpcd/DHCP activity (the runner's polls via slirp 10.0.2.2 prove the
+  # static address works; this checks the mechanism). The service journal is
+  # fetched with a non-unit-filtered journalctl call below when the runner
+  # journal is read live; the offline fallback reads the same journal dirs.
+  assert_no_guest_dhcp() {
+    local jf="$1"
+    [ -s "$jf" ] || return 0
+    if grep -qiE "dhcpcd|soliciting a DHCP lease|DHCP" "$jf"; then
+      say "--- journal excerpt (dhcp search) ---"
+      grep -inE "dhcpcd|DHCP" "$jf" | head -n 10 || true
+      e2e_fail "guest journal shows DHCP/dhcpcd activity — the guest must use static slirp networking only"
+    fi
+  }
   # Nested-KVM observability (docs/PLAN.md §7): the runner unit's
   # ExecStartPre emits exactly one stable-format status line per boot —
   #   fegies-ci: nested-kvm status: dev-kvm=<present|missing> kvm-intel-nested=<value|absent> kvm-amd-nested=<value|absent>
@@ -896,6 +939,7 @@ switching to offline nix-upper decode after shutdown"
     assert_runner_journal_clean
     assert_nested_kvm_status_marker
     assert_guest_handle_marker
+    assert_no_guest_dhcp "$FEGIES_E2E_ARTIFACTS/runner-journal.txt.system"
   fi
 
   # --- 6. graceful shutdown ------------------------------------------------------------
@@ -941,9 +985,9 @@ switching to offline nix-upper decode after shutdown"
        && command -v journalctl >/dev/null 2>&1; then
       tc=$SECONDS
       say "  console missed shutdown traces; decoding the guest journal from the nix-upper raw disk"
-      # The launcher creates upper.raw as a sparse RAW ext4 image (mkfs'd in
-      # the guest initrd, no partition table) — debugfs it directly, no
-      # qemu-img conversion / partition slice needed.
+      # The launcher creates upper.raw as a sparse RAW ext4 image (mkfs'd on
+      # the host by the launcher, no partition table) — debugfs it directly,
+      # no qemu-img conversion / partition slice needed.
       rm -rf "$E2E_TMP/jd"
       mkdir -p "$E2E_TMP/jd"
       # The overlay's upperdir is the `upper/` SUBDIR on the nix-upper
@@ -970,6 +1014,7 @@ switching to offline nix-upper decode after shutdown"
       assert_runner_journal_clean
       assert_nested_kvm_status_marker
       assert_guest_handle_marker
+      assert_no_guest_dhcp "$FEGIES_E2E_ARTIFACTS/guest-system.txt"
       cat "${E2E_STRIPPED[1]}" "$FEGIES_E2E_ARTIFACTS/guest-system.txt" \
         > "$E2E_TMP/merged-evidence.txt" 2>/dev/null || true
       serial="$E2E_TMP/merged-evidence.txt"

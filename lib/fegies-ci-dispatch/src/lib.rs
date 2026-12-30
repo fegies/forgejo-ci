@@ -21,6 +21,8 @@ pub const DEFAULT_UPPER_DISK_SIZE: &str = "40G";
 pub const DEFAULT_TMP_DISK_SIZE: &str = "16G";
 pub const DEFAULT_REPO_DISK_SIZE: &str = "8G";
 pub const DEFAULT_QEMU: &str = "qemu-system-x86_64";
+pub const DEFAULT_MKFS: &str = "mkfs.ext4";
+pub const DEFAULT_NIC: &str = "user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,dhcpstart=10.0.2.15";
 pub const DEFAULT_ATTIC_VALIDITY: &str = "9h";
 pub const DEFAULT_ATTIC_KEY_FILE: &str = "/var/lib/fegies-attic/cache-keys";
 pub const DEFAULT_ATTIC_ADM: &str = "atticd-atticadm";
@@ -75,6 +77,11 @@ pub struct JobConfig {
     pub repo_disk_size: String,
     #[serde(default = "default_qemu")]
     pub qemu: String,
+    /// Host-side ext4 formatter run on the three fresh per-job disks before
+    /// QEMU starts (the guest initrd no longer formats them). `None` / JSON
+    /// `null` disables formatting (the disks are then left untouched).
+    #[serde(default = "default_mkfs")]
+    pub mkfs: Option<String>,
     #[serde(default)]
     pub attic: Option<AtticConfig>,
 }
@@ -148,6 +155,7 @@ fn default_upper_disk_size() -> String { DEFAULT_UPPER_DISK_SIZE.to_string() }
 fn default_tmp_disk_size() -> String { DEFAULT_TMP_DISK_SIZE.to_string() }
 fn default_repo_disk_size() -> String { DEFAULT_REPO_DISK_SIZE.to_string() }
 fn default_qemu() -> String { DEFAULT_QEMU.to_string() }
+fn default_mkfs() -> Option<String> { Some(DEFAULT_MKFS.to_string()) }
 fn default_runner_token_cred() -> String { DEFAULT_RUNNER_TOKEN_CRED.to_string() }
 fn default_cache_secret_cred() -> String { DEFAULT_CACHE_SECRET_CRED.to_string() }
 fn default_attic_key_file() -> PathBuf { PathBuf::from(DEFAULT_ATTIC_KEY_FILE) }
@@ -381,7 +389,11 @@ pub fn qemu_argv(cfg: &JobConfig, instance: &str, job_dir: &Path) -> Result<Vec<
         "-device".into(), "virtio-blk-pci,drive=disk-tmp,serial=fegies-tmp".into(),
         "-drive".into(), format!("file={},if=none,format=raw,cache=unsafe,id=disk-repo", repo.display()),
         "-device".into(), "virtio-blk-pci,drive=disk-repo,serial=fegies-repo".into(),
-        "-nic".into(), "user,model=virtio-net-pci".into(),
+        // Explicit slirp network (guest static IP 10.0.2.15/24, gw + DNS
+        // 10.0.2.2 / 10.0.2.3 in modules/vm-image.nix): the guest no longer
+        // runs DHCP, so the slirp defaults are spelled out here as the single
+        // source of truth for both sides.
+        "-nic".into(), DEFAULT_NIC.into(),
         "-fw_cfg".into(), format!("name=opt/org.fegies/ci-seed,file={}", seed.display()),
         "-nographic".into(),
         "-device".into(), "virtio-serial-pci".into(),
@@ -401,6 +413,53 @@ pub fn create_raw_disk(path: &Path, size: u64) -> Result<()> {
     let f = std::fs::File::create(path)
         .with_context(|| format!("cannot create {}", path.display()))?;
     f.set_len(size).with_context(|| format!("cannot set len on {}", path.display()))?;
+    Ok(())
+}
+
+/// The mkfs.ext4 argument vector used for the three throwaway per-job ext4
+/// disks (upper / tmp / repo). Disks are ephemeral, single-boot artifacts: no
+/// journal, no reserved blocks (-m 0), no discard/trim to the sparse backing
+/// file (nodiscard), lazy inode-table init, quiet, and force (-F, fresh zeroed
+/// files carry no filesystem yet).
+pub fn mkfs_ext4_args(device: &Path, label: &str) -> Vec<String> {
+    [
+        "-q",
+        "-L",
+        label,
+        "-F",
+        "-m",
+        "0",
+        "-O",
+        "^has_journal",
+        "-E",
+        "lazy_itable_init=1,nodiscard",
+    ]
+    .into_iter()
+    .map(String::from)
+    .chain(std::iter::once(device.display().to_string()))
+    .collect()
+}
+
+/// Format `device` as a fresh throwaway no-journal ext4 with filesystem
+/// label `label`, by running `mkfs_bin` (path or PATH lookup; e.g.
+/// "mkfs.ext4" or an absolute e2fsprogs store path). Synchronous: the
+/// launcher does this for all three per-job disks BEFORE exec'ing QEMU, so
+/// the guest initrd only has to mount them (the initrd mkfs cost — ~1 s of
+/// the old boot — moves into launcher preparation on the host).
+pub fn format_disk(mkfs_bin: &str, device: &Path, label: &str) -> Result<()> {
+    let args = mkfs_ext4_args(device, label);
+    let out = std::process::Command::new(mkfs_bin)
+        .args(&args)
+        .output()
+        .with_context(|| format!("cannot run ext4 formatter '{mkfs_bin}' on {}", device.display()))?;
+    if !out.status.success() {
+        bail!(
+            "ext4 formatter '{mkfs_bin}' failed on {} ({}): {}",
+            device.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
     Ok(())
 }
 

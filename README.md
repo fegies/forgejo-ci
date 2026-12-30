@@ -7,9 +7,11 @@ VM per build job**, host-managed, with a controlled, repo-scoped build cache.
 - based on **stable nixpkgs** (`nixos-26.11`)
 - status (2026-12-30): on-demand pool (dispatcher + per-job VM instances via
   the Rust launcher), `nix flake check` green (10 checks), 44 python unit tests
-  green (1 environmental skip) + Rust crate tests (39 + 15), and the e2e
+  green (1 environmental skip) + Rust crate tests (39 + 20), and the e2e
   harness **green** (`nix run .#e2e`, real KVM direct-kernel boot of the runner
-  image against a mock Forgejo incl. a dispatch leg — boot ~7 s, ~83 s wall) — see
+  image against a mock Forgejo incl. a dispatch leg — first poll ~6.6 s after
+  kernel start, ~77 s wall; was ~11.9 s before the boot-speed changes; see
+  docs/PLAN.md §7) — see
   [`docs/PLAN.md §7`](docs/PLAN.md#7-status-of-the-nix-implementation);
   remaining live gates + per-host pre-roll checklist:
   [`docs/PRODUCTION.md`](docs/PRODUCTION.md)
@@ -54,10 +56,12 @@ direct-kernel boot artifacts: `system.squashfs` (zstd, ~405 MiB — the
 no boot disk: the Rust launcher (`fegies-ci-run`, crate
 `lib/fegies-ci-dispatch`) QEMU-loads kernel + initrd directly and attaches the
 squashfs **read-only** plus three **fresh raw sparse disks per job**
-(`upper.raw` 40 G / `tmp.raw` 16 G / `repo.raw` 8 G, created via `set_len`, no
+(`upper.raw` 40 G / `tmp.raw` 16 G / `repo.raw` 8 G, created via `set_len`,
+formatted on the host with `mkfs.ext4` (no-journal) before QEMU starts, no
 qcow2/`qemu-img`, removed with the job dir). Guest root is a single overlayfs
 over the whole `/nix` tree (squashfs lower + fresh ext4 upper); `/tmp` and the
-runner workspace get their own disks.
+runner workspace get their own disks. Guest networking is static on slirp
+(10.0.2.15/24, gw 10.0.2.2, DNS 10.0.2.3) — no DHCP/dhcpcd.
 
 Each job VM registers an **ephemeral** Forgejo runner (`ephemeral: true`,
 `forgejo-runner one-job --handle <h>`), receives *exactly one* job, and is
@@ -166,7 +170,7 @@ jobs:
 | --- | --- |
 | `flake.nix` | flake outputs: `nixosModules.default`, `lib.mkRunnerImage`, `packages.<system>.ci-vm` (linkFarm of the four direct-kernel artifacts), `packages.<system>.fegies-ci-dispatch` (launcher + dispatcher), `forgejo-runner`, `apps.e2e`, dev shell, wiring `checks` |
 | `modules/pool.nix` | host-side: on-demand pool — dispatcher unit `fegies-ci-pool-dispatch`, per-job template `fegies-ci-pool@<repo>.<handle>` (`ExecStart = fegies-ci-run %i`, `RuntimeMaxSec` 2h30m, `MemoryMax = memory + 512M`), `fegies-ci-vms.slice`, polkit rule, options (`repos[].slots`, `dispatchTokenFile`, `pollIntervalSeconds`, `claimTimeoutSeconds`, `diskGraceSeconds`, `minFreeMiB`, `maxConcurrent`, `maxLaunchesPerHandle`, `runtimeMaxSec`, `vmsMemoryMax`) |
-| `lib/fegies-ci-dispatch/` | Rust crate: `fegies-ci-run` per-job launcher (job.json → register org runner → seed + raw sparse disks → exec qemu) and `fegies-ci-dispatch` dispatcher loop (org jobs list poll, D-Bus UnitRemoved wake, admission, orphan/disk sweeps) |
+| `lib/fegies-ci-dispatch/` | Rust crate: `fegies-ci-run` per-job launcher (job.json → register org runner → seed + raw sparse disks + host-side `mkfs.ext4` → exec qemu) and `fegies-ci-dispatch` dispatcher loop (org jobs list poll, D-Bus UnitRemoved wake, admission, orphan/disk sweeps) |
 | `modules/cache-server.nix` | host-side: persistent `forgejo-runner cache-server` (loopback bind) |
 | `modules/nix-mirror.nix` | host-side: nginx pull-through mirror of `cache.nixos.org` (loopback :4129, size-capped `proxy_cache`, signed byte-passthrough) |
 | `modules/attic-cache.nix` | host-side: `atticd` on loopback :4130 + idempotent per-repo cache bootstrap (public caches + public-key map) |

@@ -9,13 +9,14 @@
 # The VM does not have a bootable disk anymore. fegies-ci-run (lib/fegies-ci-dispatch)
 #   -kernel <bzImage> -initrd <initrd> -append "$(cat kernel-params)"
 #   -drive system.squashfs (read-only virtio disk, the store's lower layer)
-#   -drive upper.raw (sparse raw ext4 upper of the root overlay, mkfs'd in initrd)
-#   -drive tmp.raw / repo.raw (sparse raw per-job ext4 disks, mkfs'd in initrd)
+#   -drive upper.raw (sparse raw ext4 upper of the root overlay)
+#   -drive tmp.raw / repo.raw (sparse raw per-job ext4 disks)
 # The three per-job disks are NO-JOURNAL ext4 (ephemeral, throwaway, single
-# boot), formatted in the INITRD (see boot.initrd.systemd.services.
-# fegies-disks-init below) — they are *guaranteed fresh artifacts* (the
-# launcher creates the files fresh per job), so formatting is idempotent via
-# an existing-fs check only.
+# boot), formatted on the HOST by the launcher (fegies-ci-run, job.json
+# `mkfs`, feature flags see mkfs_ext4_args in lib/fegies-ci-dispatch) BEFORE
+# QEMU starts — the initrd only mounts them. No blkid/mkfs/ext4 e2fsprogs
+# tools live in the initrd anymore; the initrd needs only the ext4 kernel
+# module to mount the upper disk.
 #
 # ROOT LAYOUT (single overlayfs over the whole /nix tree):
 #
@@ -107,7 +108,6 @@
   config,
   lib,
   pkgs,
-  utils,
   ...
 }:
 
@@ -136,69 +136,81 @@ let
   upperDisk = "/dev/disk/by-id/virtio-fegies-upper";
   tmpDisk = "/dev/disk/by-id/virtio-fegies-tmp";
   repoDisk = "/dev/disk/by-id/virtio-fegies-repo";
-  # systemd device unit names for the three ext4 disks (the squashfs lower
-  # needs no explicit wiring: its initrd mount unit gets the device
-  # dependencies from systemd's What=/dev/... resolution).
-  upperDiskUnit = "${utils.escapeSystemdPath upperDisk}.device";
-  tmpDiskUnit = "${utils.escapeSystemdPath tmpDisk}.device";
-  repoDiskUnit = "${utils.escapeSystemdPath repoDisk}.device";
+  # (No systemd device unit names needed: all initrd mounts are static units
+  # whose What=/dev/... paths resolve to device deps in systemd; the disks
+  # are formatted on the host before QEMU starts.)
 
   # Initrd mount points for the squashfs lower tree and the ext4 upper.
   sqfsMount = "/nix-ro"; # contains nix/store/... (the squashfs root)
   upperMount = "/nix-rt"; # overlay upperdir + workdir live here
 
-  # Format all three per-job ext4 disks idempotently in the initrd, before
-  # any mount uses them. The disks are guaranteed fresh artifacts, so this
-  # normally runs exactly once per boot; the blkid guard keeps re-runs (or
-  # accidentally reused disks) from blanking data. mkfs.ext4/blkid resolve
-  # from the initrd's /bin (see boot.initrd.systemd.extraBin below —
-  # makeInitrdNG copies binaries there with their ELF dependencies).
-  disksInitScript = ''
+  # Static guest network (no DHCP): slirp user networking with the explicit
+  # QEMU nic `-nic user,model=virtio-net-pci,net=10.0.2.0/24,host=10.0.2.2,
+  # dhcpstart=10.0.2.15` (lib/fegies-ci-dispatch DEFAULT_NIC): the guest is
+  # 10.0.2.15/24, gateway 10.0.2.2, slirp DNS 10.0.2.3. DHCP cost ~5 s per
+  # boot (dhcpcd lease probing BEFORE the runner could declare); assigning
+  # the same lease statically removes both dhcpcd and the wait for it.
+  guestIp = "10.0.2.15";
+  guestPrefix = "24";
+  slirpGateway = "10.0.2.2";
+  slirpDns = "10.0.2.3";
+
+  # Assign the static address + default route + bring the link up, on the
+  # first non-lo Ethernet interface (virtio-net-pci on the default pc/Q35
+  # machine comes up as ens3 in this pin, but the script does not hardcode
+  # the name: predictable naming is interface-order dependent). Idempotent
+  # (ip addr/route replace) and fast: no DHCP round trip, no sleeps.
+  netSetupScript = pkgs.writeShellScript "fegies-ci-net-setup" ''
     set -euo pipefail
-    export PATH="/bin:/sbin"
-    format_once() {
-      local dev="$1" label="$2"
-      if [ ! -e "$dev" ]; then
-        echo "fegies-ci-disks-init: missing block device $dev" >&2
-        exit 1
+    export PATH="${lib.makeBinPath [ pkgs.iproute2 pkgs.coreutils pkgs.gawk ]}"
+    for _ in $(seq 1 100); do
+      iface="$(ip -o link show 2>/dev/null | awk -F': ' '$2 != "lo" { print $2; exit }' || true)"
+      if [ -n "$iface" ]; then
+        ip link set dev "$iface" up
+        ip -4 addr replace ${guestIp}/${guestPrefix} dev "$iface"
+        ip -4 route replace default via ${slirpGateway} dev "$iface"
+        if [ -n "$(ip -4 route show default 2>/dev/null || true)" ]; then
+          exit 0
+        fi
       fi
-      if ! blkid -o value -s TYPE "$dev" 2>/dev/null | grep -qx "ext4"; then
-        # Disks are throwaway / single-boot: no crash-safety requirement —
-        # no journal, no reserved blocks (-m 0), no discard/trim to the
-        # backing sparse file (nodiscard), lazy inode-table init.
-        mkfs.ext4 -q -L "$label" -F -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard "$dev"
-      else
-        echo "fegies-ci-disks-init: $dev already ext4 — keeping contents"
-      fi
-    }
-    format_once ${upperDisk} fegies-upper
-    format_once ${tmpDisk} fegies-tmp
-    format_once ${repoDisk} fegies-repo
+      sleep 0.05
+    done
+    {
+      echo "fegies-ci: static network setup failed after 5s (slirp NIC never appeared)"
+      echo "── links:"; ip -o link show
+      echo "── addrs:"; ip -o addr show
+      echo "── routes:"; ip -o route show
+      echo "── dmesg tail:"; dmesg | tail -n 20 2>/dev/null || true
+    } >&2
+    exit 1
   '';
 
-  # The pin's network-online.target does not block on dhcpcd (the unit is
-  # only *wanted* by it, `before` is ordering-only) — in the direct-kernel
-  # flow the runner started before the slirp lease existed and one-job's
-  # Declare failed with "network is unreachable". Wait for a default route
-  # explicitly before declaring.
+  # The pin's network-online.target does not block on a network address
+  # being configured (it has no wait-online dependency without networkd, and
+  # with static networking there is no dhcpcd to wait for): keep an explicit
+  # default-route check before one-job's Declare (a failing Pre fails the
+  # unit → ExecStopPost powers the slot off, exactly like every other
+  # fail-fast path). The route is expected immediately (fegies-net-setup),
+  # so the loop polls at 0.1 s and only waits when the runner wins the race
+  # against the setup service.
   waitForRoute = pkgs.writeShellScript "fegies-ci-wait-net" ''
     set -euo pipefail
     export PATH="${lib.makeBinPath [ pkgs.iproute2 pkgs.coreutils pkgs.util-linux pkgs.systemd pkgs.kmod ]}"
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 100); do
       # no grep on this PATH (the runner unit's PATH is a different set) —
       # test with -n directly.
       if [ -n "$(ip -4 route show default 2>/dev/null || true)" ]; then
         exit 0
       fi
-      sleep 0.5
+      sleep 0.1
     done
     {
-      echo "fegies-ci: no default route after 60s (slirp DHCP never came up)"
+      echo "fegies-ci: no default route after 10s (static network setup never ran)"
       echo "── links:"; ip -o link show
       echo "── addrs:"; ip -o addr show
       echo "── routes:"; ip -o route show
       echo "── lsmod (net/virtio/fw):"; lsmod 2>/dev/null | /run/current-system/sw/bin/grep -E "virtio|fw_cfg|net" || true
-      echo "── dhcpcd journal:"; journalctl -u dhcpcd --no-pager -n 40 2>&1 || true
+      echo "── net setup unit:"; journalctl -u fegies-net-setup --no-pager -n 40 2>&1 || true
       echo "── dmesg tail:"; dmesg | tail -n 20 2>/dev/null || journalctl -k -n 20 --no-pager 2>&1 || true
     } >&2
     exit 1
@@ -420,11 +432,8 @@ in
       "virtio_pci"
       "virtio_blk"
       "virtio_net"
-      # CONFIG_PACKET=m in this pin: dhcpcd's DHCP socket needs the AF_PACKET
-      # family, and with module loading from the real root neutralized (see
-      # kernelModules: []) only a pre-pivot load keeps it available for the
-      # userspace DHCP client.
-      "af_packet"
+      # af_packet dropped: it was only there for dhcpcd's DHCP socket; the
+      # guest networking is static (fegies-net-setup, no dhcpcd).
       # CONFIG_ACPI_BUTTON=m + CONFIG_INPUT_EVDEV=m: the host's graceful
       # ACPI powerdown (qemu monitor system_powerdown) reaches logind via
       # the ACPI power button — the button driver registers the input
@@ -462,9 +471,8 @@ in
       device = "overlay";
       options = [
         # mount-order edges for the generator: the lower/upper have to be
-        # mounted (and the disks mkfs'd) first; systemd's fstab generator
-        # honors the x-* options and resolves them against the initrd
-        # fstab units below.
+        # mounted first; systemd's fstab generator honors the x-* options
+        # and resolves them against the initrd fstab units below.
         "x-systemd.requires-mounts-for=${sqfsMount}" # squashfs lower
         "x-systemd.requires-mounts-for=${upperMount}" # ext4 upper+work
       ];
@@ -502,46 +510,55 @@ in
         type = "ext4";
         options = "noatime,errors=continue";
         unitConfig.DefaultDependencies = false;
-        after = [ "fegies-disks-init.service" ];
-        requires = [ "fegies-disks-init.service" ];
+        # The ext4 upper disk is formatted on the HOST by the launcher
+        # (fegies-ci-run, job.mkfs) before QEMU starts — no initrd unit
+        # needed; udev's device unit resolution (after= implicit via
+        # What=/dev/...) plus the udev sysinit is enough.
+        after = [ "sysinit.target" ];
         before = [ "initrd-fs.target" ];
         requiredBy = [ "initrd-fs.target" ];
       }
     ];
 
-    # Per-job state disks (no-journal ephemeral ext4, mkfs'd in the initrd,
-    # see fegies-disks-init).
+    # Per-job state disks (no-journal ephemeral ext4, mkfs'd on the HOST by
+    # the launcher — see lib/fegies-ci-dispatch mkfs_ext4_args). Mounted in
+    # stage 2 (not neededForBoot): the root overlay is the only initrd chain.
+    # noCheck: the disks are freshly formatted throwaway artifacts; no fsck.
     fileSystems."/tmp" = {
       device = tmpDisk;
       fsType = "ext4";
+      noCheck = true;
       options = [ "noatime" "errors=continue" ];
     };
     fileSystems."/workspace" = {
       device = repoDisk;
       fsType = "ext4";
+      noCheck = true;
       options = [ "noatime" "errors=continue" ];
     };
 
-    # ext4 is needed in the initrd (mkfs + upper mount) and the overlay and
-    # squashfs modules for the root chain. stage-1 derives the neededForBoot
-    # overlay entry automatically; state the full set explicitly here so
-    # tasks/filesystems/{ext,squashfs,overlayfs}.nix wire their kernel
-    # modules + e2fsprogs into the initrd.
-    boot.initrd.supportedFilesystems = [
-      "ext4"
-      "squashfs"
-      "overlay"
-    ];
-
-    # blkid for the disks-init fs check. mkfs.ext4 and mkdir need no
-    # explicit wiring: ext4 ∈ supportedFilesystems pulls e2fsprogs into
-    # initrdBin, coreutils is there by default (initrd.nix), and
-    # makeInitrdNG copies binaries with their ELF dependencies.
-    boot.initrd.systemd.extraBin = {
-      blkid = "${pkgs.util-linux}/bin/blkid";
+    # The initrd mounts the squashfs lower (squashfs.ko), the ext4 upper
+    # (ext4.ko) and the overlay root (overlay.ko) pre-pivot. Stage-1 derives
+    # the neededForBoot overlay entry automatically; the kernel modules are
+    # already in boot.initrd.kernelModules above (`ext4`, `squashfs`,
+    # `overlay`), so the initrd does NOT list ext4 in
+    # supportedFilesystems anymore — that entry only pulled e2fsprogs
+    # (mkfs.ext4/blkid/fsck) into the initrd, and the mkfs moved to the
+    # launcher (the initrd mounts are static systemd units, not
+    # fstab-generated fsck jobs). Stage 2 still has ext4 (system
+    # supportedFilesystems from fileSystems).
+    boot.initrd.supportedFilesystems = {
+      squashfs = true;
+      overlay = true;
+      ext4 = false;
     };
-    # The disks-init unit and the overlay pre-mount helpers are shell
-    # scripts (writeShellScript): their interpreter must ride in the rd.
+
+    # No custom shell scripts in the initrd anymore (the disks-init unit and
+    # its blkid/mkfs extraBin are gone): our initrd work is native systemd
+    # mounts + module loading. The initrd shell stays enabled (true) because
+    # this pin's initrd-find-nixos-closure.service (systemd/initrd.nix) is
+    # still a bash script and needs the interpreter; disabling it made the
+    # service fail → emergency shell.
     boot.initrd.systemd.shell.enable = true;
 
     # initrd: mirror the stage-2 systemd-modules-load success semantics
@@ -552,31 +569,57 @@ in
       serviceConfig.SuccessExitStatus = "0 1";
     };
 
-    # Format the three per-job disks in the initrd before any mount uses
-    # them. Ordering: after udev's sysinit, before the ext4 upper mount
-    # (the overlay chain hangs off it). Fresh artifacts ⇒ normally a
-    # one-shot; idempotent via the blkid guard.
-    boot.initrd.systemd.services.fegies-disks-init = {
-      description = "Format the per-job VM disks (upper/tmp/repo ext4) if fresh";
-      before = [ "initrd-fs.target" "shutdown.target" ];
-      conflicts = [ "shutdown.target" ];
-      after = [ "sysinit.target" upperDiskUnit tmpDiskUnit repoDiskUnit ];
-      # pull in the device units so the service genuinely waits for the
-      # disks to appear (blind sysinit ordering raced the udev settle and
-      # the format_once dev check failed → emergency shell in the initrd).
-      wants = [ upperDiskUnit tmpDiskUnit repoDiskUnit ];
-      requiredBy = [ "initrd-fs.target" ];
-      wantedBy = [ "sysinit.target" ];
+    # The three per-job disks are formatted on the HOST by the launcher
+    # (fegies-ci-run job.mkfs, before exec'ing QEMU); no initrd disks-init
+    # unit exists anymore.
+
+    # ── static guest networking (no DHCP) ───────────────────────────────
+    # The VM is an appliance on QEMU slirp user networking with fixed
+    # addresses (DEFAULT_NIC in lib/fegies-ci-dispatch: net=10.0.2.0/24,
+    # host=10.0.2.2, dhcpstart=10.0.2.15): guest 10.0.2.15/24, gateway
+    # 10.0.2.2, DNS 10.0.2.3. No dhcpcd (saves the ~5 s lease round trip and
+    # a daemon), no DHCP at all — networking.useDHCP = false keeps the
+    # dhcpcd package and unit out of the closure.
+    networking.useDHCP = false;
+    # DNS: /etc/resolv.conf is normally generated by resolvconf (dhcpcd used
+    # to feed it via resolvconf). With DHCP gone, point it at slirp's DNS
+    # forwarder directly (resolvconf's own output would have no nameserver).
+    networking.resolvconf.enable = false;
+    environment.etc."resolv.conf".text = ''
+      nameserver ${slirpDns}
+    '';
+
+    # early: the service starts before network-pre.target / network.target,
+    # right after the virtio_net driver has bound (modules pre-loaded from
+    # the initrd, so the NIC exists by the time stage 2 starts).
+    systemd.services.fegies-net-setup = {
+      description = "Assign static slirp networking to the runner VM";
+      wantedBy = [ "network-pre.target" "multi-user.target" ];
+      before = [ "network-pre.target" "network.target" "network-online.target" ];
       unitConfig.DefaultDependencies = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        ExecStart = toString netSetupScript;
       };
-      # The `script` option (not a raw ExecStart path): NixOS derives the
-      # jobScripts store copy for the initrd automatically and rewrites
-      # ExecStart to it.
-      script = disksInitScript;
     };
+
+    # Stage-2 trims from the boot timing report (failing units that cost
+    # boot time without contributing anything to the appliance):
+    #   * systemd-remount-fs: tries to remount / (an overlayfs) with the
+    #     fstab options — fsconfig/reconfigure is not permitted on overlayfs,
+    #     the unit fails. The root is already mounted with its options by the
+    #     initrd overlay assembly; nothing to remount. Suppress the unit.
+    #   * networking.firewall: the NixOS default-enabled firewall unit fails
+    #     because iptables is absent from the appliance closure (and there is
+    #     no inbound path to protect: the guest has no listening services on
+    #     the slirp NIC; the runner is an outbound client). Disable it.
+    networking.firewall.enable = false;
+    systemd.suppressedSystemUnits = [ "systemd-remount-fs.service" ];
+    # Belt-and-braces: the systemd.services attr is always defined by the
+    # NixOS systemd module, so disabling it also removes it from the unit
+    # set (the suppressedSystemUnits entry covers any upstream copy).
+    systemd.services.systemd-remount-fs.enable = false;
 
     # VM images from this module start at this baseline.
     system.stateVersion = lib.mkDefault "26.11";
@@ -630,20 +673,19 @@ in
       description = "Fegies CI ephemeral Forgejo runner (one job, then poweroff)";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" "fegies-net-setup.service" ];
 
       # ExecStartPre, in order (each exactly once):
       #  1. the nested-kvm status marker (pure sysfs reads, tolerant per
       #     field, no sleeps) — observability for the remaining nested-KVM
       #     live gate (docs/PLAN.md §7); e2e asserts this line's PRESENCE
       #     in the decoded guest journal, values not asserted.
-      #  2. the network wait: the pin's network-online.target does not
-      #     block on the DHCP lease (dhcpcd is only *wanted by* it, `before`
-      #     is ordering-only): in the direct-kernel flow the runner started
-      #     before the slirp lease existed and one-job's Declare failed
-      #     with "network is unreachable". Wait for a default route before
-      #     declaring (a failing Pre fails the unit → its ExecStopPost
-      #     powers the slot off, exactly like every other fail-fast path).
+      #  2. the network wait: a default-route check before one-job's Declare
+      #     (with static networking fegies-net-setup has already assigned
+      #     the address/route, so this normally returns immediately; it
+      #     guards against ordering races. A failing Pre fails the unit → its
+      #     ExecStopPost powers the slot off, exactly like every other
+      #     fail-fast path).
       serviceConfig.ExecStartPre = [
         (toString nestedKvmStatusScript)
         (toString waitForRoute)
