@@ -63,12 +63,37 @@ attic_cfg="$(mktemp -d /tmp/fegies-push-XXXXXX)"
 trap 'rm -rf "$attic_cfg"' EXIT
 mkdir -p "$attic_cfg/attic"
 server_url="${FEGIES_ATTIC_SERVER_URL%/}"
-cat > "$attic_cfg/attic/config.toml" <<EOF
-default-server = "fleet"
-[servers.fleet]
-endpoint = "$server_url/"
-token = "$FEGIES_ATTIC_TOKEN"
-EOF
+# TOML basic-string quoting: escape backslash + double quote so no seed
+# value (server URL, token) can break out of the string or inject TOML.
+toml_quote() {
+  local v="$1" c i
+  if [[ "$v" == *$'\n'* || "$v" == *$'\r'* ]]; then
+    return 1
+  fi
+  # " and \ are the only characters that need escaping in a TOML basic
+  # string: emit one extra backslash before each of them (single pass, so
+  # the freshly inserted backslashes are not escaped again).
+  c=""
+  for ((i = 0; i < ${#v}; i++)); do
+    case "${v:i:1}" in
+      ['"'\\]) c+="\\${v:i:1}" ;;
+      *) c+="${v:i:1}" ;;
+    esac
+  done
+  printf '"%s"' "$c"
+}
+{
+  printf 'default-server = "fleet"\n'
+  printf '[servers.fleet]\n'
+  if endpoint_q="$(toml_quote "$server_url/")" &&
+     token_q="$(toml_quote "$FEGIES_ATTIC_TOKEN")"; then
+    printf 'endpoint = %s\n' "$endpoint_q"
+    printf 'token = %s\n' "$token_q"
+  else
+    echo "fegies-ci: nix-push-hook: warning: attic env carries a newline — skipping push of $OUT_PATHS" >&2
+    exit 0
+  fi
+} > "$attic_cfg/attic/config.toml"
 
 echo "fegies-ci: nix-push-hook: pushing $OUT_PATHS to attic cache '$FEGIES_ATTIC_CACHE'" >&2
 # `timeout` bounds the whole push so a wedged atticd upload can neither hang

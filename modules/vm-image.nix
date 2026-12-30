@@ -286,6 +286,10 @@ ${concatMapStrings (label: "        - ${label}\n") cfg.labels}
             "trusted-public-keys"
             "extra-trusted-public-keys"
             "post-build-hook"
+            # Meaningless in a single-user (no daemon) guest and misleading
+            # if inherited from a host/consumer module.
+            "trusted-users"
+            "allowed-users"
           ])
           config.nix.settings)
       )
@@ -692,14 +696,20 @@ in
       ];
 
       # The unit (and thereby every job process, host backend included) runs
-      # with the boot-rendered nix.conf — substituters, trust keys and the
-      # post-build push hook ours, nobody else's.
+      # with the boot-rendered nix.conf as its DEFAULT — substituters, trust
+      # keys and the post-build push hook come from the seed. This is a
+      # noisy-neighbour default, NOT an enforced boundary: without a nix
+      # daemon the job runs as the same root user and can rewrite the file,
+      # override trust settings or unset env (see the push-hook header). The
+      # blast radius is contained by the repo-scoped attic token and the
+      # loopback-only caches (docs/PLAN.md §4), not by in-VM enforcement.
       environment.NIX_CONF_DIR = "/run/fegies-ci/nix-conf";
 
       # Tools the ExecStart/hook shell out to (findutils: xargs in the push
-      # hook; systemd: poweroff).
+      # hook; gawk: safe runner-config render; systemd: poweroff).
       path = [
         pkgs.coreutils
+        pkgs.gawk
         pkgs.gnused
         pkgs.findutils
         pkgs.jq
@@ -741,8 +751,25 @@ in
           ATTIC_TOKEN="$(jq -r '.nix_cache_token // empty' ${seed})"
           ATTIC_NAME="$(jq -r '.nix_cache_name // empty' ${seed})"
           ATTIC_KEY="$(jq -r '.nix_cache_public_key // empty' ${seed})"
-          jq -r .cache_secret ${seed} > "$state/cache-secret"
+          # 0600 from creation: no window where the cache HMAC sits
+          # world-readable (the unit's UMask=0077 covers it too).
+          ( umask 077; jq -r .cache_secret ${seed} > "$state/cache-secret" )
           chmod 600 "$state/cache-secret"
+
+          # nix.conf prints the attic fields UNQUOTED: any whitespace (incl.
+          # an embedded newline) could inject extra nix.conf directives
+          # (e.g. a second trusted-public-keys / extra-substituters line).
+          # A trailing newline in the runner fields would likewise break out
+          # of the YAML scalar. A seed with either is not one the launcher
+          # could mint — for the runners abort; for attic, go mirror-only.
+          if [[ "$FORGEJO_URL$RUNNER_UUID$RUNNER_TOKEN$CACHE_URL" == *$'\n'* ]]; then
+            echo "fegies-ci: seed runner field carries a trailing newline — aborting" >&2
+            exit 1
+          fi
+          if [[ "$ATTIC_URL$ATTIC_TOKEN$ATTIC_NAME$ATTIC_KEY" == *[[:space:]]* ]]; then
+            echo "fegies-ci: attic seed field carries whitespace — mirror/upstream only" >&2
+            ATTIC_URL="" ATTIC_TOKEN="" ATTIC_NAME="" ATTIC_KEY=""
+          fi
 
           # Attic fields are all-or-nothing: anything partial means the slot
           # could not mint the full attic config (e.g. missing public key) —
@@ -771,13 +798,45 @@ in
             fi
           fi
 
+          # Render runner-config.yaml: the template's placeholders sit where
+          # YAML scalars go, so every seed value is emitted as a JSON string
+          # (a valid YAML double-quoted scalar) — a value with `|`, `&`, `\`,
+          # quotes or an embedded newline can neither corrupt the document
+          # nor inject lines/keys. Literal replacement is done in gawk via
+          # ENVIRON (no sed regex/replacement metacharacters, no escape
+          # processing) and only on the placeholder's own line.
           config="$state/runner-config.yaml"
-          sed \
-            -e "s|__FORGEJO_URL__|''${FORGEJO_URL}|g" \
-            -e "s|__RUNNER_UUID__|''${RUNNER_UUID}|g" \
-            -e "s|__RUNNER_TOKEN__|''${RUNNER_TOKEN}|g" \
-            -e "s|__CACHE_URL__|''${CACHE_URL}|g" \
-            ${runnerConfigTemplate} > "$config"
+          umask 077 # 0600 at open — no world-readable window for the render
+          # JSON-encoded string (compact, no -r: -r would strip the quotes)
+          quoted() { jq -cn --arg v "$1" '$v'; }
+          FEGIES_Q_URL="$(quoted "$FORGEJO_URL")"
+          FEGIES_Q_UUID="$(quoted "$RUNNER_UUID")"
+          FEGIES_Q_TOKEN="$(quoted "$RUNNER_TOKEN")"
+          FEGIES_Q_CACHE_URL="$(quoted "$CACHE_URL")"
+          export FEGIES_Q_URL FEGIES_Q_UUID FEGIES_Q_TOKEN FEGIES_Q_CACHE_URL
+          gawk '
+            /__FORGEJO_URL__/ {
+              i = index($0, "__FORGEJO_URL__")
+              print substr($0, 1, i - 1) ENVIRON["FEGIES_Q_URL"] substr($0, i + 15)
+              next
+            }
+            /__RUNNER_UUID__/ {
+              i = index($0, "__RUNNER_UUID__")
+              print substr($0, 1, i - 1) ENVIRON["FEGIES_Q_UUID"] substr($0, i + 15)
+              next
+            }
+            /__RUNNER_TOKEN__/ {
+              i = index($0, "__RUNNER_TOKEN__")
+              print substr($0, 1, i - 1) ENVIRON["FEGIES_Q_TOKEN"] substr($0, i + 16)
+              next
+            }
+            /__CACHE_URL__/ {
+              i = index($0, "__CACHE_URL__")
+              print substr($0, 1, i - 1) ENVIRON["FEGIES_Q_CACHE_URL"] substr($0, i + 15)
+              next
+            }
+            { print }
+          ' ${runnerConfigTemplate} > "$config"
           chmod 600 "$config"
 
           # --- nix.conf (this unit sets NIX_CONF_DIR=/run/fegies-ci/nix-conf) ---
@@ -835,6 +894,11 @@ in
         # Waiting for a job to be offered must not look like a hang.
         TimeoutStartSec = "0";
         RuntimeDirectory = "fegies-ci";
+        # Everything under /run/fegies-ci carries seed secrets (runner token,
+        # cache HMAC, attic JWT): keep the dir and every file 0700/0600 from
+        # creation.
+        RuntimeDirectoryMode = "0700";
+        UMask = "0077";
         # Belt-and-braces poweroff: ExecStopPost runs even when the runner
         # script itself fails early (e.g. missing fw_cfg seed) — otherwise the
         # slot VM hangs until the host's RuntimeMaxSec kills it.
