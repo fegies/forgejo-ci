@@ -701,40 +701,11 @@ impl Dispatch {
                     }
                 }
                 Action::RemoveJobDir { ref instance } => {
-                    // Defense in depth: validate the instance name before any
-                    // remove_dir_all, and never remove a symlink or non-dir.
-                    if !is_valid_job_instance(instance) {
-                        eprintln!(
-                            "fegies-ci: dispatch: error: refusing to remove invalid job dir instance '{instance}'"
-                        );
-                        continue;
-                    }
-                    let dir = job_dir(&self.cfg.statedir, instance);
-                    match std::fs::symlink_metadata(&dir) {
-                        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
-                            eprintln!(
-                                "fegies-ci: dispatch: warning: skipping non-directory job dir {}",
-                                dir.display()
-                            );
-                            continue;
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            eprintln!(
-                                "fegies-ci: dispatch: error: cannot inspect {}: {e}",
-                                dir.display()
-                            );
-                            continue;
-                        }
-                    }
-                    match std::fs::remove_dir_all(&dir) {
+                    // Validation + no-follow removal lives in the library
+                    // helper (`remove_job_dir_if_real`).
+                    match remove_job_dir_if_real(&self.cfg.statedir, instance) {
                         Ok(()) => eprintln!("fegies-ci: dispatch: {}", action.describe()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => eprintln!(
-                            "fegies-ci: dispatch: error: cannot remove {}: {e}",
-                            dir.display()
-                        ),
+                        Err(e) => eprintln!("fegies-ci: dispatch: {e}"),
                     }
                 }
             }
@@ -768,8 +739,12 @@ async fn run() -> Result<()> {
     let cfg = load_dispatch_config(&opts.config)?;
     let cred_dir = resolve_credentials_dir(&opts)?;
     let token = read_credential_trimmed(&cred_dir, &cfg.dispatch_token_credential)?;
+    // Bounded connect + request timeouts (shared with the launcher): a
+    // blackholed Forgejo must not block each reconcile tick (including the
+    // unit-listing / sweep work) for the full request timeout.
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
         .build()
         .context("cannot build HTTP client")?;
 

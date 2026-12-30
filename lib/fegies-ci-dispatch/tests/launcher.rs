@@ -684,6 +684,33 @@ fn credentials_trimmed_and_raw() {
     std::fs::write(dir.join("empty"), " \n\t").unwrap();
     assert!(read_credential_trimmed(&dir, "empty").is_err());
     assert!(read_credential_trimmed(&dir, "missing").is_err());
+    // Raw reader rejects empty / whitespace-only content but preserves
+    // non-empty values byte-for-byte (trailing newline included).
+    std::fs::write(dir.join("raw-empty"), "").unwrap();
+    assert!(read_credential_raw(&dir, "raw-empty").is_err());
+    assert!(read_credential_raw(&dir, "empty").is_err());
+    assert!(read_credential_raw(&dir, "missing").is_err());
+}
+
+#[test]
+fn qemu_argv_strips_crlf_kernel_params() {
+    let dir = tmpdir("argv-crlf");
+    let instance = "projectMercury.9d52c7d8-aebe-426b-b015-dd453aacaada";
+    let jobdir = job_dir(&dir, instance);
+    std::fs::create_dir_all(&jobdir).unwrap();
+    let kp = std::env::temp_dir().join(format!("fegies-ci-test-kp-crlf-{}", std::process::id()));
+    std::fs::write(&kp, "console=ttyS0 init=/nix/store/xxx/init\r\n").unwrap();
+    let job = FIXTURE_JOB.replace(
+        "/nix/store/ddd-kernel-params",
+        &kp.display().to_string(),
+    );
+    std::fs::write(jobdir.join("job.json"), job).unwrap();
+    let inst = Instance::parse(instance).unwrap();
+    let cfg = load_job(&jobdir, &inst).unwrap();
+    let argv = qemu_argv(&cfg, instance, &jobdir).unwrap();
+    let i = argv.iter().position(|a| a == "-append").unwrap();
+    assert_eq!(argv[i + 1], "console=ttyS0 init=/nix/store/xxx/init");
+    let _ = std::fs::remove_file(&kp);
 }
 
 #[test]

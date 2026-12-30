@@ -131,16 +131,97 @@ fn normalize_labels(raw: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Lowercased scheme of a `scheme://…` URL, or `None` when there is no
+/// scheme. `forgejo_url` is interpolated into API URLs (`{url}/api/v1/…`),
+/// so it must be a plain `https://` (or loopback `http://`) base URL.
+fn url_scheme(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let valid = !scheme.is_empty()
+        && scheme.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-');
+    if valid && !rest.is_empty() {
+        Some(scheme.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Host part of a `scheme://host[:port][/…]` URL, lowercased (includes the
+/// brackets of an IPv6 literal like `[::1]`); empty for a malformed URL.
+fn url_host(url: &str) -> String {
+    let after = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => return String::new(),
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(i) => &authority[..=i],
+            None => authority,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.to_ascii_lowercase()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// Plain `http://` is only tolerated for a loopback Forgejo URL: the org
+/// runner token and read-only dispatch token travel on every request, so
+/// anything else would put them on the wire in clear text. Same rule as
+/// `modules/pool.nix` (assertion) and `modules/nix-mirror.nix`.
+fn validate_forgejo_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        bail!("forgejoUrl must not be empty");
+    }
+    let scheme = url_scheme(trimmed).ok_or_else(|| {
+        anyhow::anyhow!("forgejoUrl must be an http(s):// URL, got '{trimmed}'")
+    })?;
+    let host = url_host(trimmed);
+    if host.is_empty() {
+        bail!("forgejoUrl must include a host, got '{trimmed}'");
+    }
+    match scheme.as_str() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(&host) => Ok(()),
+        "http" => bail!(
+            "forgejoUrl must use https:// (plain http:// is only allowed for a loopback Forgejo: 127.0.0.1, localhost or [::1]), got '{trimmed}'"
+        ),
+        other => bail!("forgejoUrl must be an http(s):// URL, got scheme '{other}' in '{trimmed}'"),
+    }
+}
+
+/// Org names are interpolated verbatim into `/api/v1/orgs/{org}/…` URLs:
+/// restrict them to `[A-Za-z0-9._-]+` (same charset as the NixOS assertion
+/// in `modules/pool.nix`) so a name with spaces/quotes/slashes cannot build
+/// malformed API URLs.
+fn is_valid_org(org: &str) -> bool {
+    !org.is_empty()
+        && org
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
 impl DispatchConfigFile {
     pub fn validate(self) -> Result<DispatchConfig> {
-        if self.forgejo_url.trim().is_empty() {
-            bail!("forgejoUrl must not be empty");
-        }
-        if self.org.trim().is_empty() {
+        validate_forgejo_url(&self.forgejo_url)?;
+        let org = self.org.trim().to_string();
+        if org.is_empty() {
             bail!("org must not be empty");
         }
+        if !is_valid_org(&org) {
+            bail!("org '{org}' must match ^[A-Za-z0-9._-]+$ (org is interpolated into API URLs)");
+        }
+        if self.org != org {
+            bail!("org '{}' must not carry surrounding whitespace", self.org);
+        }
         let labels = normalize_labels(&self.labels)?;
-        let org = self.org.trim().to_string();
         if !self.job_template.org.is_empty() && self.job_template.org != org {
             bail!(
                 "jobTemplate.org '{}' does not match org '{}'",
@@ -150,6 +231,15 @@ impl DispatchConfigFile {
         }
         if self.job_template.forgejo_url.is_empty() {
             bail!("jobTemplate.forgejoUrl must be set (the guest-facing Forgejo URL)");
+        }
+        // The guest-facing URL is not held to the https-unless-loopback rule:
+        // the in-VM runner reaches it through slirp (plain http://10.0.2.2
+        // in the e2e harness), and the host-side tokens never go there.
+        if url_scheme(self.job_template.forgejo_url.trim()).is_none() {
+            bail!(
+                "jobTemplate.forgejoUrl must be an http(s):// URL, got '{}'",
+                self.job_template.forgejo_url
+            );
         }
         if self.job_template.image.squashfs.as_os_str().is_empty() {
             bail!("jobTemplate.image is required");
@@ -1584,4 +1674,34 @@ pub fn scan_job_dirs(statedir: &Path, now_secs: u64) -> Result<Vec<JobDirInfo>> 
     }
     out.sort_by(|a, b| a.instance.cmp(&b.instance));
     Ok(out)
+}
+
+/// Remove `<statedir>/jobs/<instance>` for a stale job dir (the
+/// `Action::RemoveJobDir` handler). Defense in depth: validates the instance
+/// name before any `remove_dir_all`, and refuses to remove a symlink or
+/// non-directory at the leaf. `Ok(())` also covers "nothing to do" (invalid
+/// name / symlink leaf / already gone); an `Err` carries a diagnostic line
+/// for the dispatcher log.
+///
+/// `std::fs::remove_dir_all` does not follow symlinks (rustc 1.91: a leaf
+/// symlink is unlinked, and a symlink among the children is unlinked rather
+/// than traversed), so the `symlink_metadata` check is belt-and-braces.
+pub fn remove_job_dir_if_real(statedir: &Path, instance: &str) -> Result<()> {
+    if !is_valid_job_instance(instance) {
+        bail!("refusing to remove invalid job dir instance '{instance}'");
+    }
+    let dir = job_dir(statedir, instance);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+            bail!("skipping non-directory job dir {}", dir.display());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("cannot inspect {}: {e}", dir.display()),
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("cannot remove {}: {e}", dir.display())),
+    }
 }

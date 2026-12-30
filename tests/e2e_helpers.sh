@@ -778,16 +778,17 @@ EOF
   done
   cp "$seed" "$jobdir/job.json" "$jobdir/runner.id" "$FEGIES_E2E_ARTIFACTS/" 2>/dev/null
   # Org-scoped ephemeral runner registered under fegies-ci-<repo>-<handle>.
+  expected_runner="fegies-ci-${instance%%.*}-$handle"
   mock_get "/_inspect/runners" |
-    jq -e --arg n "fegies-ci-${instance%%.*}-$handle" \
+    jq -e --arg n "$expected_runner" \
       'length == 1 and .[0].name == $n and .[0].ephemeral == true' >/dev/null 2>&1 \
-    || e2e_fail "mock /_inspect/runners: expected exactly one ephemeral runner named fegies-ci-${instance%%.*}-$handle (got $(mock_get "/_inspect/runners" | jq -c '[.[].name]' 2>/dev/null))"
+    || e2e_fail "mock /_inspect/runners: expected exactly one ephemeral runner named $expected_runner (got $(mock_get "/_inspect/runners" | jq -c '[.[].name]' 2>/dev/null))"
   mock_get "/_inspect/requests" |
     jq -e --arg p "/api/v1/orgs/fegies/actions/runners" \
       'any(.[]; .method == "POST" and .path == $p and .auth == "token fegies-test-token")' >/dev/null 2>&1 \
     || e2e_fail "mock request log lacks the org-scoped runner registration POST (token auth, trim of trailing newline)"
   say "  seed ok (uuid/token non-empty, handle=$handle, cache_secret 64 h, chmod 600, guest-view forgejo_url)"
-  say "  runner.id ok, raw sparse disks ok (upper=2G/tmp=1G/repo=1G, host-formatted no-journal ext4), mock registry ok (ephemeral fegies-ci-${instance%%.*}-$handle)"
+  say "  runner.id ok, raw sparse disks ok (upper=2G/tmp=1G/repo=1G, host-formatted no-journal ext4), mock registry ok (ephemeral $expected_runner)"
 
   # --- 4. boot (job dir 1) ------------------------------------------------------------
   say "phase 4/8: VM boot (serial log: artifacts/serial-1.log)"
@@ -1059,10 +1060,11 @@ switching to offline nix-upper decode after shutdown"
     [ -f "$E2E_JOBDIR/seed.json" ] || e2e_fail "launcher did not write $E2E_JOBDIR/seed.json (job dir 2)"
     jq -e --arg h "$handle" '.handle == $h' "$E2E_JOBDIR/seed.json" >/dev/null 2>&1 \
       || e2e_fail "seed.json (job dir 2): handle mismatch"
+    expected_runner="fegies-ci-${instance%%.*}-$handle"
     mock_get "/_inspect/runners" |
-      jq -e --arg n "fegies-ci-${instance%%.*}-$handle" \
+      jq -e --arg n "$expected_runner" \
         'length == 2 and any(.[]; .name == $n and .ephemeral == true)' >/dev/null 2>&1 \
-      || e2e_fail "mock /_inspect/runners: expected 2 ephemeral runners incl. $n (got $(mock_get "/_inspect/runners" | jq -c '[.[].name]' 2>/dev/null))"
+      || e2e_fail "mock /_inspect/runners: expected 2 ephemeral runners incl. $expected_runner (got $(mock_get "/_inspect/runners" | jq -c '[.[].name]' 2>/dev/null))"
     say "  job dir 2 registered ($(grep -m1 "registered runner" "$FEGIES_E2E_ARTIFACTS/qemu-2.err" || true))"
     cp "$E2E_JOBDIR/seed.json" "$FEGIES_E2E_ARTIFACTS/seed-2.json" 2>/dev/null || true
     tc=$SECONDS

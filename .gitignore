@@ -3,3 +3,4 @@ result*
 *.qcow2
 *.pyc
 __pycache__/
+target/

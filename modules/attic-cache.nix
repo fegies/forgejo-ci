@@ -272,9 +272,12 @@ in
         # Repo names are passed to the bootstrap as a space-separated list
         # (FEGIES_ATTIC_REPOS, looped over unquoted by the shell) and used as
         # attic cache names — restrict them to the same charset pool.nix
-        # enforces so no name can split into extra words/flags.
-        assertion = lib.all (r: builtins.match "[a-zA-Z0-9_-]+" r != null) cfg.repos;
-        message = "fegies.ci.atticCache.repos contains a name outside [a-zA-Z0-9_-] (${lib.concatStringsSep ", " (lib.filter (r: builtins.match "[a-zA-Z0-9_-]+" r == null) cfg.repos)}).";
+        # enforces so no name can split into extra words/flags. A leading `-`
+        # would be read as a flag by `attic cache info/create/configure` (e.g.
+        # `-x`) — the first char must be alphanumeric/underscore (also the
+        # pool's repo-name charset), so `-flag`-shaped names are rejected.
+        assertion = lib.all (r: builtins.match "[a-zA-Z0-9_][a-zA-Z0-9_-]*" r != null) cfg.repos;
+        message = "fegies.ci.atticCache.repos contains a name outside [a-zA-Z0-9_][a-zA-Z0-9_-]* (no leading `-`): (${lib.concatStringsSep ", " (lib.filter (r: builtins.match "[a-zA-Z0-9_][a-zA-Z0-9_-]*" r == null) cfg.repos)}).";
       }
     ];
 
